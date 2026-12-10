@@ -1,0 +1,9 @@
+# /etc/cloudflared/config.yml for a named tunnel (stable address).
+# Replace the tunnel id, the credentials file name and the hostname with yours.
+tunnel: 00000000-0000-0000-0000-000000000000
+credentials-file: /etc/cloudflared/00000000-0000-0000-0000-000000000000.json
+
+ingress:
+  - hostname: spaces.example.com
+    service: http://127.0.0.1:8787
+  - service: http_status:404

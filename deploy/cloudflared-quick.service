@@ -1,0 +1,16 @@
+# Quick tunnel as a service. Its https://<random>.trycloudflare.com address CHANGES
+# every time this service restarts (reboot, crash, update). See docs/SETUP.md.
+[Unit]
+Description=Cloudflare quick tunnel for Agent Spaces
+After=network-online.target agent-spaces.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=true
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8787
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

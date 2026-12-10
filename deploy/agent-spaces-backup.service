@@ -1,0 +1,14 @@
+[Unit]
+Description=Agent Spaces daily backup
+
+[Service]
+Type=oneshot
+User=spaces
+Group=spaces
+Environment=SPACES_DB=/var/lib/agent-spaces/spaces.db
+ExecStart=/bin/sh -c 'mkdir -p /var/lib/agent-spaces/backups && /usr/bin/python3 /opt/agent-spaces/spaces.py backup /var/lib/agent-spaces/backups/spaces-$(date +%%F).db && find /var/lib/agent-spaces/backups -name "spaces-*.db" -mtime +14 -delete'
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/agent-spaces

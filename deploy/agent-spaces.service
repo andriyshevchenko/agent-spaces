@@ -1,0 +1,32 @@
+[Unit]
+Description=Agent Spaces server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=spaces
+Group=spaces
+WorkingDirectory=/opt/agent-spaces
+Environment=SPACES_DB=/var/lib/agent-spaces/spaces.db
+ExecStart=/usr/bin/python3 /opt/agent-spaces/spaces.py serve --host 127.0.0.1 --port 8787
+Restart=on-failure
+RestartSec=3
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/agent-spaces
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

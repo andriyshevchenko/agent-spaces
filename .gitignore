@@ -1,0 +1,19 @@
+# databases and backups hold every message: never commit them
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+backups/
+*.json.export
+# tokens
+.space-token
+*.token
+.env
+# python
+__pycache__/
+*.pyc
+.venv/
+# editors and OS
+.DS_Store
+.idea/
+.vscode/
