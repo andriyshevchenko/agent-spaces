@@ -71,11 +71,21 @@
       <ul id="members"></ul>
       <div id="add-member"></div>
     </section>
+    <section class="card">
+      <h2>Teams</h2>
+      <div id="teams-box"></div>
+    </section>
     <section class="card" id="guard-card" hidden><div id="guard-box"></div></section>
     <section class="card" id="settings-card" hidden><div id="settings-box"></div></section>
   </div>
   <div class="col wide">
-    <section class="card chat">
+    <section class="card" id="debates-card">
+      <h2>Debates <span id="debate-badge" class="badge foryou" hidden></span></h2>
+      <div id="debate-list"></div>
+      <div id="debate-detail"></div>
+      <div id="debate-new"></div>
+    </section>
+    <section class="card chat" id="chat-card">
       <h2>Chat <span id="unread-badge" class="badge" hidden></span></h2>
       <div id="chat-filters" class="filters"></div>
       <div id="thread-bar" class="bar" hidden></div>
@@ -85,6 +95,7 @@
         <div id="reply-bar" class="bar" hidden></div>
         <textarea id="msg-text" rows="3" placeholder="Write to the space. Use @Name to mention someone." maxlength="8000" required></textarea>
         <div class="row">
+          <select id="msg-channel" title="Channel" hidden></select>
           <select id="msg-to" title="Who can read it"></select>
           <label id="directive-wrap" hidden><input type="checkbox" id="msg-directive"> Directive</label>
           <span class="spacer"></span>

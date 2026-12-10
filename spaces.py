@@ -26,8 +26,10 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-VERSION = "2.0.0"
-SCHEMA_VERSION = 2
+VERSION = "3.0.0"
+AGENT_MIN_ROUND = 30          # minutes: each round of a debate an agent opens
+MAX_VOTE_CHANGES = 10         # per voter per debate
+SCHEMA_VERSION = 3
 
 TOKEN_PREFIX = "spc_"
 TOKEN_RE = re.compile(r"spc_[A-Za-z0-9_\-]{16,}")   # refused anywhere in shared text
@@ -45,6 +47,7 @@ MAX_WAITS_PER_ACCOUNT = 4  # long-polls one account may hold open at once
 MAX_AGENTS_PER_PERSON = 20 # agent accounts one person may own (an admin can raise it on the CLI)
 DEFAULT_RATE = 240       # requests per account per minute
 SEEN_WRITE_EVERY = 15    # seconds between last-seen writes
+TICK_EVERY = 5           # seconds between checks for debate deadlines and lapsed claims
 
 ROLES = ("admin", "planner", "member")
 TODO_STATUSES = ("open", "in_progress", "blocked", "review", "done")
@@ -52,11 +55,22 @@ MEMBER_STATUSES = ("open", "in_progress", "blocked", "review")   # "done" is for
 PRIORITIES = ("low", "normal", "high", "urgent")
 DEFAULT_SETTINGS = {
     "max_claims_per_agent": 2,        # open claims one agent may hold
-    "claim_ttl_hours": 24,            # an idle claim can be taken over after this
+    "claim_ttl_minutes": 90,          # an agent's claim lapses after this long without a check-in (0: never)
     "agents_per_human": 2,            # agents a non-admin may add to this space
     "coordinator_can_add_todos": 0,   # 1: the space coordinator may add and remove to-dos
     "max_members": 300,
+    "agents_open_debates": 1,         # 1: agents may open debates; 0: only people may
+    "max_open_debates": 10,           # debates running at once in this space
+    "debates_per_member": 2,          # debates one member may have running at once
 }
+
+DEBATE_OPEN = ("positions", "discussion", "voting")
+DEBATE_CLOSED = ("decided", "no_decision", "vetoed", "withdrawn")
+DEBATE_DEFAULT_MINUTES = {"positions": 120, "discussion": 180, "voting": 120}
+DEBATE_ROLES = ("contrarian", "summarizer")
+OPTION_KEYS = "ABCDEFGHIJ"
+MAX_DEBATE_TEXT = 4000
+MAX_WEEK_MINUTES = 7 * 24 * 60
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(HERE, "static")
@@ -118,6 +132,7 @@ CREATE TABLE IF NOT EXISTS members(
   handoff_at REAL,
   autonomous INTEGER NOT NULL DEFAULT 0,
   revoked INTEGER NOT NULL DEFAULT 0,
+  team_id INTEGER,
   UNIQUE(space_id, account_id)
 );
 CREATE TABLE IF NOT EXISTS todos(
@@ -146,6 +161,8 @@ CREATE TABLE IF NOT EXISTS messages(
   mentions TEXT NOT NULL DEFAULT '[]',
   reply_to INTEGER,
   thread_id INTEGER,
+  team_id INTEGER,
+  debate_id INTEGER,
   created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS events(
@@ -185,6 +202,92 @@ CREATE TABLE IF NOT EXISTS audit(
   action TEXT NOT NULL,
   detail TEXT NOT NULL DEFAULT '{}'
 );
+CREATE TABLE IF NOT EXISTS teams(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  lead_id INTEGER REFERENCES members(id),
+  created_at REAL NOT NULL,
+  deleted INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS debates(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  question TEXT NOT NULL DEFAULT '',
+  options TEXT NOT NULL,
+  author_id INTEGER REFERENCES members(id),
+  team_id INTEGER,
+  voters TEXT NOT NULL DEFAULT 'agents',
+  eligible TEXT NOT NULL DEFAULT '[]',
+  quorum INTEGER NOT NULL,
+  minutes TEXT NOT NULL,
+  phase TEXT NOT NULL,
+  phase_ends_at REAL,
+  root_message_id INTEGER,
+  outcome TEXT,
+  overruled INTEGER NOT NULL DEFAULT 0,
+  result TEXT,
+  close_reason TEXT NOT NULL DEFAULT '',
+  closed_by INTEGER REFERENCES members(id),
+  decided_at REAL,
+  positions_revealed INTEGER NOT NULL DEFAULT 0,
+  ballots_revealed INTEGER NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS debate_roles(
+  debate_id INTEGER NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
+  member_id INTEGER NOT NULL REFERENCES members(id),
+  role TEXT NOT NULL,
+  PRIMARY KEY(debate_id, member_id, role)
+);
+CREATE TABLE IF NOT EXISTS debate_positions(
+  debate_id INTEGER NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
+  member_id INTEGER NOT NULL REFERENCES members(id),
+  option_key TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  PRIMARY KEY(debate_id, member_id)
+);
+CREATE TABLE IF NOT EXISTS debate_summaries(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  debate_id INTEGER NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
+  member_id INTEGER REFERENCES members(id),
+  phase TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS debate_ballots(
+  debate_id INTEGER NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
+  member_id INTEGER NOT NULL REFERENCES members(id),
+  ranking TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  PRIMARY KEY(debate_id, member_id)
+);
+CREATE TABLE IF NOT EXISTS debate_ballot_changes(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  debate_id INTEGER NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
+  member_id INTEGER NOT NULL REFERENCES members(id),
+  old_ranking TEXT NOT NULL,
+  new_ranking TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS debate_actions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  debate_id INTEGER NOT NULL REFERENCES debates(id) ON DELETE CASCADE,
+  option_key TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  todo_id INTEGER,
+  old_goal TEXT,
+  new_goal TEXT,
+  reverted INTEGER NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL
+);
 CREATE INDEX IF NOT EXISTS events_space_seq ON events(space_id, seq);
 CREATE INDEX IF NOT EXISTS messages_space_id ON messages(space_id, id);
 CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id);
@@ -193,7 +296,16 @@ CREATE INDEX IF NOT EXISTS todos_space ON todos(space_id, deleted);
 CREATE INDEX IF NOT EXISTS members_space ON members(space_id);
 CREATE INDEX IF NOT EXISTS members_account ON members(account_id);
 CREATE INDEX IF NOT EXISTS credentials_account ON credentials(account_id);
+CREATE INDEX IF NOT EXISTS messages_team ON messages(space_id, team_id);
+CREATE INDEX IF NOT EXISTS debates_space ON debates(space_id, phase);
+CREATE INDEX IF NOT EXISTS teams_space ON teams(space_id, deleted);
 """
+
+MIGRATE_2_TO_3 = (
+    "ALTER TABLE members ADD COLUMN team_id INTEGER",
+    "ALTER TABLE messages ADD COLUMN team_id INTEGER",
+    "ALTER TABLE messages ADD COLUMN debate_id INTEGER",
+)
 
 
 # --------------------------------------------------------------------------
@@ -336,10 +448,26 @@ class Store:
         self.version = 0
         self.event_cache = {}             # events never change once written, so answers can be shared
         self.cache_lock = threading.Lock()
+        self.clock = now                  # tests may replace this to move time forward
+        self.last_claim_sweep = 0.0
         c = self.connect()
         try:
             c.execute("PRAGMA journal_mode=WAL")
             v = c.execute("PRAGMA user_version").fetchone()[0]
+            if v == 2:   # version 2 databases gain teams and debates
+                c.execute("BEGIN IMMEDIATE")
+                for sql in MIGRATE_2_TO_3:
+                    c.execute(sql)
+                # claim_ttl_hours became claim_ttl_minutes; keep each space's choice (0 stays "never")
+                for sp_id, raw in c.execute("SELECT id, settings FROM spaces").fetchall():
+                    st = json.loads(raw or "{}")
+                    if "claim_ttl_hours" in st:
+                        h = st.pop("claim_ttl_hours")
+                        st["claim_ttl_minutes"] = min(10000, h * 60) if is_int(h) and h > 0 else 0
+                        c.execute("UPDATE spaces SET settings=? WHERE id=?", (json.dumps(st), sp_id))
+                c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")   # in the same transaction as the ALTERs
+                c.execute("COMMIT")
+                v = SCHEMA_VERSION
             if v not in (0, SCHEMA_VERSION):
                 raise SystemExit(f"database schema {v} is not supported by this version ({SCHEMA_VERSION})")
             if v == 0 and c.execute("SELECT 1 FROM sqlite_master WHERE name='members'").fetchone() \
@@ -404,7 +532,7 @@ class Store:
     def settings(c, space_id):
         r = c.execute("SELECT settings FROM spaces WHERE id=?", (space_id,)).fetchone()
         out = dict(DEFAULT_SETTINGS)
-        out.update(json.loads(r["settings"]) if r else {})
+        out.update({k: v for k, v in (json.loads(r["settings"]) if r else {}).items() if k in DEFAULT_SETTINGS})
         return out
 
     # -- accounts and credentials -------------------------------------------------
@@ -579,6 +707,15 @@ class Store:
         return out
 
     @staticmethod
+    def team_brief(c, team_id):
+        if team_id is None:
+            return None
+        t = c.execute("SELECT id, name, deleted FROM teams WHERE id=?", (team_id,)).fetchone()
+        if t is None:
+            return None
+        return {"id": t["id"], "name": t["name"], "removed": True} if t["deleted"] else {"id": t["id"], "name": t["name"]}
+
+    @staticmethod
     def account_out(c, a):
         out = {"id": a["id"], "name": a["name"], "kind": a["kind"], "disabled": bool(a["disabled"]),
                "server_admin": bool(a["server_admin"]), "created_at": iso(a["created_at"]),
@@ -596,7 +733,8 @@ class Store:
     def member_out(cls, c, r, private=False):
         out = {"id": r["id"], "account_id": r["account_id"], "name": r["name"], "kind": r["kind"],
                "role": r["role"], "last_seen_at": iso(r["last_seen_at"]), "status": r["status_text"],
-               "active_until": iso(r["active_until"]), "joined_at": iso(r["created_at"])}
+               "active_until": iso(r["active_until"]), "joined_at": iso(r["created_at"]),
+               "team": cls.team_brief(c, r["team_id"])}
         if r["kind"] == "agent":
             o = cls.brief(c, r["owner_id"]) if r["owner_id"] else None
             out["owner"] = {"id": o["id"], "name": o["name"]} if o else None
@@ -635,12 +773,13 @@ class Store:
                 "to": [cls.brief(c, m) for m in json.loads(r["recipients"])],
                 "mentions": json.loads(r["mentions"]),
                 "body": r["body"], "reply_to": r["reply_to"], "thread_id": r["thread_id"],
+                "team": cls.team_brief(c, r["team_id"]), "debate_id": r["debate_id"],
                 "reply_count": replies, "created_at": iso(r["created_at"])}
 
     @classmethod
     def space_out(cls, c, r):
         settings = dict(DEFAULT_SETTINGS)
-        settings.update(json.loads(r["settings"]))
+        settings.update({k: v for k, v in json.loads(r["settings"]).items() if k in DEFAULT_SETTINGS})
         return {"id": r["id"], "name": r["name"], "goal": r["goal"], "links": json.loads(r["links"]),
                 "settings": settings, "coordinator": cls.brief(c, r["coordinator_id"]),
                 "archived": bool(r["archived"]), "created_at": iso(r["created_at"]),
@@ -650,17 +789,57 @@ class Store:
     FOR_ME_SQL = ("(m.author_id IS NOT ?1) AND ("
                   " EXISTS(SELECT 1 FROM json_each(m.recipients) WHERE value=?1)"
                   " OR EXISTS(SELECT 1 FROM json_each(m.mentions) WHERE value=?1)"
-                  " OR (m.kind='directive' AND m.recipients='[]')"
+                  " OR (m.kind='directive' AND m.recipients='[]' AND (m.team_id IS NULL OR"
+                  "     m.team_id IS (SELECT x.team_id FROM members x WHERE x.id=?1)))"
                   " OR m.reply_to IN (SELECT p.id FROM messages p WHERE p.space_id=m.space_id AND p.author_id=?1))")
     VISIBLE_SQL = ("(m.recipients='[]' OR m.author_id=?1 OR "
                    "EXISTS(SELECT 1 FROM json_each(m.recipients) WHERE value=?1))")
 
+    @staticmethod
+    def sees_all(c, member):
+        """People and the space coordinator read every team channel and every team's debates."""
+        return member["kind"] == "human" or is_coordinator(c, member)
+
+    @classmethod
+    def channel_sql(cls, c, member):
+        """Which channels a member reads: people and the coordinator all of them; any other agent the
+        main channel, its own team's channel, and messages sent to it or mentioning it."""
+        if cls.sees_all(c, member):
+            return "1"
+        team = c.execute("SELECT team_id FROM members WHERE id=?", (member["id"],)).fetchone()
+        own = f" OR m.team_id={int(team[0])}" if team is not None and team[0] is not None else ""
+        return ("(m.team_id IS NULL" + own + " OR EXISTS(SELECT 1 FROM json_each(m.recipients) WHERE value=?1)"
+                " OR EXISTS(SELECT 1 FROM json_each(m.mentions) WHERE value=?1))")
+
+    def can_see_team(self, c, member, team_id):
+        if team_id is None or self.sees_all(c, member):
+            return True
+        r = c.execute("SELECT team_id FROM members WHERE id=?", (member["id"],)).fetchone()
+        return r is not None and r[0] == team_id
+
+    def redact(self, c, type_, data, viewer):
+        """Messages addressed to others stay private to them; a team's channel and debates stay with
+        the team (and with people and the coordinator)."""
+        team = data.get("team") if isinstance(data, dict) else None
+        if team and (type_ == "message.posted" or type_.startswith("debate.")) \
+                and not self.can_see_team(c, viewer, team.get("id")):
+            if type_ == "message.posted" and (viewer["id"] in [t["id"] for t in data.get("to") or [] if t]
+                                              or viewer["id"] in (data.get("mentions") or [])):
+                return data
+            return {"id": data.get("id"), "private": True, "team": team}
+        if type_ == "message.posted" and data.get("to") and (data.get("author") or {}).get("id") != viewer["id"] \
+                and viewer["id"] not in [t["id"] for t in data["to"] if t]:
+            return {"id": data.get("id"), "private": True, "author": data.get("author")}
+        return data
+
     def counts(self, c, member):
         mid, sid, read = member["id"], member["space_id"], member["read_message_id"]
+        chan = self.channel_sql(c, member)
         unread = c.execute(f"SELECT COUNT(*) FROM messages m WHERE m.space_id=?2 AND m.id>?3 "
-                           f"AND m.author_id IS NOT ?1 AND {self.VISIBLE_SQL}", (mid, sid, read)).fetchone()[0]
+                           f"AND m.author_id IS NOT ?1 AND {self.VISIBLE_SQL} AND {chan}",
+                           (mid, sid, read)).fetchone()[0]
         for_me = c.execute(f"SELECT COUNT(*) FROM messages m WHERE m.space_id=?2 AND m.id>?3 "
-                           f"AND {self.FOR_ME_SQL} AND {self.VISIBLE_SQL}", (mid, sid, read)).fetchone()[0]
+                           f"AND {self.FOR_ME_SQL} AND {self.VISIBLE_SQL} AND {chan}", (mid, sid, read)).fetchone()[0]
         return unread, for_me
 
     # -- dashboard --------------------------------------------------------------------
@@ -815,6 +994,9 @@ class Store:
         c.execute("UPDATE todos SET claimed_by=NULL, status=CASE WHEN status='in_progress' THEN 'open' ELSE status END "
                   "WHERE claimed_by=? AND deleted=0", (r["id"],))
         c.execute("UPDATE members SET reports_to=? WHERE reports_to=?", (r["reports_to"], r["id"]))
+        c.execute("UPDATE teams SET lead_id=NULL WHERE lead_id=?", (r["id"],))
+        c.execute("DELETE FROM debate_roles WHERE member_id=? AND debate_id IN "
+                  "(SELECT id FROM debates WHERE phase IN ('positions','discussion','voting'))", (r["id"],))
         if c.execute("UPDATE spaces SET coordinator_id=NULL WHERE id=? AND coordinator_id=?",
                      (r["space_id"], r["id"])).rowcount:
             self.event(c, r["space_id"], actor_id, "coordinator.changed", {"from": self.brief(c, r["id"]), "to": None})
@@ -894,7 +1076,7 @@ class Store:
             self.event(c, sid, actor_id, "coordinator.changed", {"from": self.brief(c, old), "to": self.brief(c, new)})
 
     def api_update_member(self, me, member_id, body):
-        allowed = {"role", "reports_to", "autonomous", "handoff"}
+        allowed = {"role", "reports_to", "autonomous", "handoff", "team_id"}
         if not body or set(body) - allowed:
             raise ApiError(400, "you can change: " + ", ".join(sorted(allowed)))
         sid = me["space_id"]
@@ -920,6 +1102,9 @@ class Store:
                 if not (me["role"] == "admin" or is_coordinator(c, me)):
                     raise ApiError(403, "only admins and the space coordinator arrange who reports to whom")
                 self._set_reports_to(c, sid, r, body["reports_to"])
+                public_change = True
+            if "team_id" in body:
+                self._set_member_team(c, me, r, body["team_id"])
                 public_change = True
             if "handoff" in body:
                 if r["id"] != me["id"] and r["owner_id"] != me["id"]:
@@ -1099,8 +1284,14 @@ class Store:
         return [self.todo_out(c, r) for r in c.execute(sql + " ORDER BY position, id", args)]
 
     def _messages(self, c, me, before=None, after=0, limit=100, author=None, for_me=False,
-                  kind=None, thread=None):
-        sql = f"SELECT m.* FROM messages m WHERE m.space_id=?2 AND {self.VISIBLE_SQL}"
+                  kind=None, thread=None, channel=None, debate=None):
+        sql = f"SELECT m.* FROM messages m WHERE m.space_id=?2 AND {self.VISIBLE_SQL} AND {self.channel_sql(c, me)}"
+        if channel == "main":
+            sql += " AND m.team_id IS NULL"
+        elif channel is not None:
+            sql += f" AND m.team_id={int(channel)}"
+        if debate is not None:
+            sql += f" AND m.debate_id={int(debate)}"
         args = {"1": me["id"], "2": me["space_id"]}
         params = [me["id"], me["space_id"]]
         extra = []
@@ -1129,6 +1320,7 @@ class Store:
 
     def state(self, me, message_limit=100):
         sid = me["space_id"]
+        self.tick_space(sid)
 
         def fn(c):
             space = self.space_out(c, c.execute("SELECT * FROM spaces WHERE id=?", (sid,)).fetchone())
@@ -1137,6 +1329,10 @@ class Store:
             return {"me": self.member_out(c, row, private=True), "space": space,
                     "members": self._members(c, sid), "todos": self._todos(c, sid),
                     "messages": self._messages(c, me, limit=message_limit),
+                    "teams": self._teams(c, sid),
+                    "open_debates": sum(1 for d in c.execute("SELECT * FROM debates WHERE space_id=? AND phase IN "
+                                                             "('positions','discussion','voting')", (sid,)).fetchall()
+                                        if self.can_see_debate(c, me, d)),
                     "unread": unread, "for_me": for_me,
                     "cursor": self.cursor(c, sid), "server_time": iso(now())}
         return self.read(fn)
@@ -1144,13 +1340,14 @@ class Store:
     def inbox(self, me, limit=50):
         """What's new for me: start here every session."""
         sid = me["space_id"]
+        self.tick_space(sid)
 
         def fn(c):
             row = c.execute("SELECT * FROM members WHERE id=?", (me["id"],)).fetchone()
             read = row["read_message_id"]
             space = c.execute("SELECT * FROM spaces WHERE id=?", (sid,)).fetchone()
             unread, for_me = self.counts(c, row)
-            new = self._messages(c, me, after=read, limit=limit)
+            new = self._messages(c, row, after=read, limit=limit)
             fm = self._messages(c, me, after=read, limit=limit, for_me=True)
             my_todos = [t for t in self._todos(c, sid, claimed_by=me["id"]) if t["status"] != "done"]
             # to-do events since my saved cursor that touched my to-dos or were done by others to me
@@ -1169,6 +1366,21 @@ class Store:
                     changes.append({"seq": e["seq"], "type": e["type"], "actor": self.brief(c, e["actor_id"]),
                                     "todo": {"id": d.get("id"), "title": d.get("title"), "status": d.get("status"),
                                              "priority": d.get("priority")}, "at": iso(e["created_at"])})
+            debates = []
+            for d in c.execute("SELECT * FROM debates WHERE space_id=? AND phase IN ('positions','discussion','voting') "
+                               "ORDER BY phase_ends_at", (sid,)).fetchall():
+                voters = self._live_voters(c, d)
+                roles = self._roles(c, d["id"])
+                mine = [r for r, ids in roles.items() if row["id"] in ids]
+                if row["id"] in voters or mine or row["kind"] == "human":
+                    b = self._debate_brief(c, d)
+                    b.update(i_can_vote=row["id"] in voters, my_roles=mine,
+                             next_step=self._next_step(c, d, row, voters, roles))
+                    debates.append(b)
+            recent = [self._debate_brief(c, d) for d in c.execute(
+                "SELECT * FROM debates WHERE space_id=? AND phase IN ('decided','no_decision','vetoed') AND "
+                "COALESCE(decided_at, updated_at)>? ORDER BY COALESCE(decided_at, updated_at) DESC LIMIT 50",
+                (sid, now() - 7 * 86400)).fetchall() if self.can_see_debate(c, row, d)][:10]
             out = {"me": self.member_out(c, row, private=True),
                    "space": {"id": sid, "name": space["name"], "goal": space["goal"],
                              "archived": bool(space["archived"]),
@@ -1177,6 +1389,8 @@ class Store:
                    "for_me": fm, "new_messages": new,
                    "more_messages": len(new) >= limit,
                    "my_todos": my_todos, "todo_changes": changes, "more_todo_changes": more_changes,
+                   "debates": debates, "recent_decisions": recent,
+                   "team": self.team_brief(c, row["team_id"]),
                    "open_todos": c.execute("SELECT COUNT(*) FROM todos WHERE space_id=? AND deleted=0 AND status='open' "
                                            "AND claimed_by IS NULL", (sid,)).fetchone()[0],
                    "cursor": cursor, "server_time": iso(now())}
@@ -1235,7 +1449,7 @@ class Store:
                         self.event_cache.pop(next(iter(self.event_cache)))
                     self.event_cache[key] = hit
             shared, more = hit
-            evs = [dict(e, data=self.redact(e["type"], e["data"], me["id"])) for e in shared]
+            evs = [dict(e, data=self.redact(c, e["type"], e["data"], me)) for e in shared]
             cursor = evs[-1]["seq"] if more else max(top, 0)
             return evs, cursor, more
 
@@ -1256,14 +1470,6 @@ class Store:
             return [{"seq": r["seq"], "type": r["type"], "actor": self.brief(c, r["actor_id"]),
                      "data": json.loads(r["data"]), "at": iso(r["created_at"])} for r in rows], more
         return self.read(fn)
-
-    @staticmethod
-    def redact(type_, data, viewer_id):
-        """Messages addressed to others stay private to them."""
-        if type_ == "message.posted" and data.get("to") and (data.get("author") or {}).get("id") != viewer_id \
-                and viewer_id not in [t["id"] for t in data["to"] if t]:
-            return {"id": data.get("id"), "private": True, "author": data.get("author")}
-        return data
 
     def wait_events(self, me, since, wait, limit, **filters):
         deadline = time.monotonic() + wait
@@ -1341,6 +1547,15 @@ class Store:
             ids = [r[0] for r in c.execute("SELECT id FROM members WHERE space_id=?", (sid,))]
             c.execute("UPDATE spaces SET coordinator_id=NULL WHERE id=?", (sid,))
             c.execute("UPDATE members SET owner_id=NULL, reports_to=NULL WHERE space_id=?", (sid,))
+            dids = "(SELECT id FROM debates WHERE space_id=?)"
+            for tbl in ("debate_roles", "debate_positions", "debate_summaries", "debate_ballots",
+                        "debate_ballot_changes", "debate_actions"):
+                c.execute(f"DELETE FROM {tbl} WHERE debate_id IN {dids}", (sid,))
+            c.execute("UPDATE debates SET author_id=NULL, closed_by=NULL WHERE space_id=?", (sid,))
+            c.execute("DELETE FROM debates WHERE space_id=?", (sid,))
+            c.execute("UPDATE members SET team_id=NULL WHERE space_id=?", (sid,))
+            c.execute("UPDATE teams SET lead_id=NULL WHERE space_id=?", (sid,))
+            c.execute("DELETE FROM teams WHERE space_id=?", (sid,))
             c.execute("DELETE FROM todos WHERE space_id=?", (sid,))
             c.execute("DELETE FROM messages WHERE space_id=?", (sid,))
             c.execute("DELETE FROM events WHERE space_id=?", (sid,))
@@ -1372,18 +1587,22 @@ class Store:
             if viewer is None:
                 msgs = c.execute("SELECT * FROM messages WHERE space_id=? ORDER BY id", (space_id,)).fetchall()
             else:
-                msgs = c.execute(f"SELECT m.* FROM messages m WHERE m.space_id=?2 AND {self.VISIBLE_SQL} ORDER BY m.id",
+                msgs = c.execute(f"SELECT m.* FROM messages m WHERE m.space_id=?2 AND {self.VISIBLE_SQL} "
+                                 f"AND {self.channel_sql(c, me)} ORDER BY m.id",
                                  (viewer, space_id)).fetchall()
             evs = []
             for r in c.execute("SELECT * FROM events WHERE space_id=? ORDER BY seq", (space_id,)):
                 data = json.loads(r["data"])
                 if viewer is not None:
-                    data = self.redact(r["type"], data, viewer)
+                    data = self.redact(c, r["type"], data, me)
                 evs.append({"seq": r["seq"], "type": r["type"], "actor_id": r["actor_id"], "data": data, "at": iso(r["created_at"])})
             return {"exported_at": iso(now()), "version": VERSION, "space": self.space_out(c, sp),
                     "members": members,
                     "todos": [self.todo_out(c, r) for r in c.execute("SELECT * FROM todos WHERE space_id=? ORDER BY id", (space_id,))],
                     "messages": [self.message_out(c, r, viewer) for r in msgs],
+                    "teams": self._teams(c, space_id),
+                    "debates": [self._debate_out(c, d, me if me is not None else {"id": None, "kind": "human", "role": "admin"})
+                                for d in c.execute("SELECT * FROM debates WHERE space_id=? ORDER BY id", (space_id,)).fetchall()],
                     "events": evs}
         out = self.read(fn)
         self.write(lambda c: self.audit(c, by_account, "space.exported", space_id=space_id), notify=False)
@@ -1498,9 +1717,11 @@ class Store:
             took_over = None
             if r["claimed_by"] not in (None, me["id"]):
                 holder = c.execute("SELECT * FROM members WHERE id=?", (r["claimed_by"],)).fetchone()
-                ttl = settings["claim_ttl_hours"] * 3600
+                ttl = settings["claim_ttl_minutes"] * 60
                 last = max(r["updated_at"], (holder["last_seen_at"] or 0) if holder else 0)
-                if holder is not None and not holder["revoked"] and (not ttl or now() - last < ttl):
+                lapsed = holder is not None and holder["kind"] == "agent" and ttl and self.clock() - last >= ttl \
+                    and r["status"] in ("in_progress", "blocked")
+                if holder is not None and not holder["revoked"] and not lapsed:
                     raise ApiError(409, f"already claimed by {holder['name']}")
                 took_over = holder["name"] if holder else None
             if r["claimed_by"] != me["id"] and me["kind"] == "agent":
@@ -1555,6 +1776,10 @@ class Store:
         to = body.get("to", [])
         if not isinstance(to, list) or len(to) > 200 or not all(is_int(x) for x in to):
             raise ApiError(400, "'to' must be a list of member ids")
+        team_given = "team_id" in body
+        team_id = body.get("team_id")
+        if team_id is not None and not is_int(team_id):
+            raise ApiError(400, "team_id must be a team id, or null for the main channel")
         sid = me["space_id"]
         # Find @mentions before taking the write lock; it can be slow on long texts.
         candidates = find_mentions(text, self.read(lambda c: c.execute(
@@ -1565,12 +1790,25 @@ class Store:
                 raise ApiError(403, "only the space coordinator, planners and admins post directives")
             thread_id = None
             audience = to
+            channel = team_id
+            debate_id = None
             if reply_to is not None:
-                parent = c.execute(f"SELECT m.* FROM messages m WHERE m.id=?2 AND m.space_id=?3 AND {self.VISIBLE_SQL}",
-                                   (me["id"], reply_to, sid)).fetchone()
+                parent = c.execute(f"SELECT m.* FROM messages m WHERE m.id=?2 AND m.space_id=?3 AND {self.VISIBLE_SQL} "
+                                   f"AND {self.channel_sql(c, me)}", (me["id"], reply_to, sid)).fetchone()
                 if parent is None:
                     raise ApiError(400, "reply_to is not a message you can see in this space")
                 thread_id = parent["thread_id"] or parent["id"]
+                if team_given and team_id != parent["team_id"]:
+                    raise ApiError(400, "a reply stays in its parent's channel; leave out team_id")
+                channel = parent["team_id"]   # a reply stays in its channel
+                if channel is not None and c.execute("SELECT deleted FROM teams WHERE id=?", (channel,)).fetchone()[0]:
+                    raise ApiError(409, "that team was removed, so its channel is closed; post in the main channel")
+                debate_id = parent["debate_id"]
+                if debate_id is not None:
+                    d = c.execute("SELECT phase FROM debates WHERE id=?", (debate_id,)).fetchone()
+                    if d is not None and d["phase"] == "positions" and me["kind"] == "agent":
+                        raise ApiError(409, "this debate is still collecting blind positions; post yours with "
+                                            f"PUT /debates/{debate_id}/position and discuss once positions are revealed")
                 parent_to = json.loads(parent["recipients"])
                 if parent_to and not to:
                     # A reply to a private message stays private to the same people.
@@ -1578,13 +1816,18 @@ class Store:
             for mid in to:
                 if not c.execute("SELECT 1 FROM members WHERE id=? AND space_id=? AND revoked=0", (mid, sid)).fetchone():
                     raise ApiError(400, f"'to' has {mid}, which is not a member of this space")
+            if channel is not None:
+                team = self._team(c, sid, channel)
+                if not (me["team_id"] == team["id"] or self._can_manage_teams(c, me)):
+                    raise ApiError(403, f"only members of the team '{team['name']}' post in its channel")
             current = {r[0] for r in c.execute("SELECT id FROM members WHERE space_id=? AND revoked=0", (sid,))}
             mentions = [m for m in candidates if m != me["id"] and m in current]
             if audience:   # in a private message, only its readers can be mentioned
                 mentions = [m for m in mentions if m in audience]
-            mid = c.execute("INSERT INTO messages(space_id,author_id,body,kind,recipients,mentions,reply_to,thread_id,created_at) "
-                            "VALUES(?,?,?,?,?,?,?,?,?)", (sid, me["id"], text, kind, json.dumps(sorted(set(audience))),
-                                                          json.dumps(mentions), reply_to, thread_id, now())).lastrowid
+            mid = c.execute("INSERT INTO messages(space_id,author_id,body,kind,recipients,mentions,reply_to,thread_id,"
+                            "team_id,debate_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                            (sid, me["id"], text, kind, json.dumps(sorted(set(audience))), json.dumps(mentions),
+                             reply_to, thread_id, channel, debate_id, now())).lastrowid
             # Your own message counts as read.
             c.execute("UPDATE members SET read_message_id=MAX(read_message_id, ?) WHERE id=? AND read_message_id>=?",
                       (mid, me["id"], mid - 1))
@@ -1614,6 +1857,897 @@ class Store:
                 self.event(c, sid, me["id"], "member.status", out)
             return out
         return self.write(fn)
+
+    # -- teams ----------------------------------------------------------------------------------
+    def _can_manage_teams(self, c, me):
+        return (me["kind"] == "human" and can_plan(me)) or is_coordinator(c, me)
+
+    @staticmethod
+    def _team(c, sid, team_id):
+        t = c.execute("SELECT * FROM teams WHERE id=? AND space_id=? AND deleted=0", (team_id, sid)).fetchone() \
+            if is_int(team_id) else None
+        if t is None:
+            raise ApiError(404, "no such team in this space")
+        return t
+
+    def _team_out(self, c, t):
+        members = [self.brief(c, r["id"]) for r in c.execute(
+            "SELECT id FROM members WHERE team_id=? AND revoked=0 ORDER BY kind DESC, name COLLATE NOCASE", (t["id"],))]
+        return {"id": t["id"], "name": t["name"], "lead": self.brief(c, t["lead_id"]), "members": members,
+                "created_at": iso(t["created_at"])}
+
+    def _teams(self, c, sid):
+        return [self._team_out(c, t) for t in c.execute(
+            "SELECT * FROM teams WHERE space_id=? AND deleted=0 ORDER BY name COLLATE NOCASE", (sid,))]
+
+    def teams(self, me):
+        return self.read(lambda c: self._teams(c, me["space_id"]))
+
+    def _check_team_name(self, c, sid, name, except_id=None):
+        name = check_text(name, "name", 60, required=True).strip()
+        if c.execute("SELECT 1 FROM teams WHERE space_id=? AND deleted=0 AND name=? COLLATE NOCASE AND id IS NOT ?",
+                     (sid, name, except_id)).fetchone():
+            raise ApiError(409, f"there is already a team called '{name}'")
+        return name
+
+    def _set_team_lead(self, c, sid, t, lead_id, actor_id):
+        if lead_id is not None:
+            m = c.execute("SELECT * FROM members WHERE id=? AND space_id=? AND revoked=0",
+                          (lead_id, sid)).fetchone() if is_int(lead_id) else None
+            if m is None:
+                raise ApiError(400, "lead_id must be a member of this space, or null")
+            c.execute("UPDATE teams SET lead_id=NULL WHERE lead_id=? AND id<>?", (m["id"], t["id"]))
+            if m["team_id"] != t["id"]:
+                c.execute("UPDATE members SET team_id=? WHERE id=?", (t["id"], m["id"]))
+                self.event(c, sid, actor_id, "member.updated",
+                           self.member_out(c, c.execute("SELECT * FROM members WHERE id=?", (m["id"],)).fetchone()))
+        c.execute("UPDATE teams SET lead_id=? WHERE id=?", (lead_id, t["id"]))
+
+    def create_team(self, me, body):
+        if set(body) - {"name", "lead_id"}:
+            raise ApiError(400, "a team takes: name, lead_id")
+        sid = me["space_id"]
+
+        def fn(c):
+            if not self._can_manage_teams(c, me):
+                raise ApiError(403, "only admins, planners and the space coordinator arrange teams")
+            if c.execute("SELECT COUNT(*) FROM teams WHERE space_id=? AND deleted=0", (sid,)).fetchone()[0] >= 50:
+                raise ApiError(409, "a space can have at most 50 teams")
+            name = self._check_team_name(c, sid, body.get("name"))
+            tid = c.execute("INSERT INTO teams(space_id,name,created_at) VALUES(?,?,?)", (sid, name, now())).lastrowid
+            t = c.execute("SELECT * FROM teams WHERE id=?", (tid,)).fetchone()
+            if body.get("lead_id") is not None:
+                self._set_team_lead(c, sid, t, body["lead_id"], me["id"])
+            out = self._team_out(c, c.execute("SELECT * FROM teams WHERE id=?", (tid,)).fetchone())
+            self.event(c, sid, me["id"], "team.created", out)
+            return out
+        return self.write(fn)
+
+    def update_team(self, me, team_id, body):
+        if not body or set(body) - {"name", "lead_id"}:
+            raise ApiError(400, "you can change: lead_id, name")
+        sid = me["space_id"]
+
+        def fn(c):
+            if not self._can_manage_teams(c, me):
+                raise ApiError(403, "only admins, planners and the space coordinator arrange teams")
+            t = self._team(c, sid, team_id)
+            if "name" in body:
+                c.execute("UPDATE teams SET name=? WHERE id=?", (self._check_team_name(c, sid, body["name"], t["id"]), t["id"]))
+            if "lead_id" in body:
+                self._set_team_lead(c, sid, t, body["lead_id"], me["id"])
+            out = self._team_out(c, c.execute("SELECT * FROM teams WHERE id=?", (t["id"],)).fetchone())
+            self.event(c, sid, me["id"], "team.updated", out)
+            return out
+        return self.write(fn)
+
+    def delete_team(self, me, team_id):
+        sid = me["space_id"]
+
+        def fn(c):
+            if not self._can_manage_teams(c, me):
+                raise ApiError(403, "only admins, planners and the space coordinator arrange teams")
+            t = self._team(c, sid, team_id)
+            if c.execute("SELECT 1 FROM debates WHERE team_id=? AND phase IN ('positions','discussion','voting')",
+                         (t["id"],)).fetchone():
+                raise ApiError(409, "this team has a debate running; let it finish or withdraw it first")
+            c.execute("UPDATE teams SET deleted=1, lead_id=NULL WHERE id=?", (t["id"],))
+            c.execute("UPDATE members SET team_id=NULL WHERE team_id=?", (t["id"],))
+            self.event(c, sid, me["id"], "team.deleted", {"id": t["id"], "name": t["name"]})
+            return {"id": t["id"], "deleted": True}
+        return self.write(fn)
+
+    def _set_member_team(self, c, me, r, team_id):
+        if not self._can_manage_teams(c, me):
+            raise ApiError(403, "only admins, planners and the space coordinator arrange teams")
+        if team_id is not None:
+            self._team(c, me["space_id"], team_id)
+        if r["team_id"] != team_id:
+            c.execute("UPDATE teams SET lead_id=NULL WHERE lead_id=? AND id IS NOT ?", (r["id"], team_id))
+            c.execute("UPDATE members SET team_id=? WHERE id=?", (team_id, r["id"]))
+
+    # -- debates ---------------------------------------------------------------------------------
+    def _debate(self, c, me, debate_id):
+        d = c.execute("SELECT * FROM debates WHERE id=? AND space_id=?", (debate_id, me["space_id"])).fetchone() \
+            if is_int(debate_id) else None
+        if d is None or not self.can_see_debate(c, me, d):
+            raise ApiError(404, "no such debate in this space")
+        return d
+
+    def can_see_debate(self, c, me, d):
+        """A team's debate is for the team, people and the coordinator, and stays open to everyone it
+        was given to (its voters and role holders), even if they have since moved to another team."""
+        if self.can_see_team(c, me, d["team_id"]) or me["id"] in json.loads(d["eligible"]):
+            return True
+        return c.execute("SELECT 1 FROM debate_roles WHERE debate_id=? AND member_id=?", (d["id"], me["id"])).fetchone() is not None
+
+    @staticmethod
+    def _live_voters(c, d):
+        """Eligible voters (fixed when the debate opened) who are still members."""
+        ids = json.loads(d["eligible"])
+        if not ids:
+            return []
+        rows = c.execute(f"SELECT id FROM members WHERE revoked=0 AND id IN ({','.join('?' * len(ids))})", ids).fetchall()
+        live = {r["id"] for r in rows}
+        return [i for i in ids if i in live]
+
+    @staticmethod
+    def _roles(c, debate_id):
+        out = defaultdict(list)
+        for r in c.execute("SELECT member_id, role FROM debate_roles WHERE debate_id=? ORDER BY member_id", (debate_id,)):
+            out[r["role"]].append(r["member_id"])
+        return out
+
+    def _can_steer(self, c, me, d):
+        """Who may move a debate along early, give it more time or change its roles: people who are its
+        author, a planner or an admin. Agents can't, so no agent can hurry a vote its allies have won
+        or keep a debate open to hold its place."""
+        return me["kind"] == "human" and (d["author_id"] == me["id"] or can_plan(me))
+
+    @staticmethod
+    def _check_minutes(body, name, lo):
+        v = body.get(name + "_minutes", DEBATE_DEFAULT_MINUTES[name])
+        if not is_int(v) or not lo <= v <= MAX_WEEK_MINUTES:
+            raise ApiError(400, f"'{name}_minutes' must be an integer from {lo} to {MAX_WEEK_MINUTES}")
+        return v
+
+    def _check_options(self, raw):
+        if not isinstance(raw, list) or not 2 <= len(raw) <= len(OPTION_KEYS):
+            raise ApiError(400, f"'options' must be a list of 2 to {len(OPTION_KEYS)} options")
+        out = []
+        for i, o in enumerate(raw):
+            if isinstance(o, str):
+                o = {"label": o}
+            if not isinstance(o, dict) or set(o) - {"label", "description", "todos", "goal"}:
+                raise ApiError(400, "each option is a text, or an object with label, description, todos and goal")
+            opt = {"key": OPTION_KEYS[i], "label": check_text(o.get("label"), "options.label", MAX_TITLE, required=True).strip(),
+                   "description": check_text(o.get("description"), "options.description", MAX_DEBATE_TEXT)}
+            todos = o.get("todos") or []
+            if not isinstance(todos, list) or len(todos) > 10:
+                raise ApiError(400, "options.todos must be a list of at most 10 to-dos")
+            opt["todos"] = []
+            for t in todos:
+                if not isinstance(t, dict) or set(t) - {"title", "description", "priority"}:
+                    raise ApiError(400, "each to-do takes title, description and priority")
+                pr = t.get("priority", "normal")
+                if pr not in PRIORITIES:
+                    raise ApiError(400, f"priority must be one of {', '.join(PRIORITIES)}")
+                opt["todos"].append({"title": check_text(t.get("title"), "todos.title", MAX_TITLE, required=True),
+                                     "description": check_text(t.get("description"), "todos.description", MAX_TEXT),
+                                     "priority": pr})
+            if o.get("goal") is not None:
+                opt["goal"] = check_text(o["goal"], "options.goal", MAX_TEXT, required=True)
+            out.append(opt)
+        if len({o["label"].casefold() for o in out}) != len(out):
+            raise ApiError(400, "two options have the same label")
+        return out
+
+    def create_debate(self, me, body):
+        allowed = {"title", "question", "options", "team_id", "voters", "quorum", "roles", "auto_roles",
+                   "positions_minutes", "discussion_minutes", "voting_minutes"}
+        if set(body) - allowed:
+            raise ApiError(400, "a debate takes: " + ", ".join(sorted(allowed)))
+        title = check_text(body.get("title"), "title", MAX_TITLE, required=True).strip()
+        question = check_text(body.get("question"), "question", MAX_DEBATE_TEXT)
+        options = self._check_options(body.get("options"))
+        voters = body.get("voters", "agents")
+        if voters not in ("agents", "everyone"):
+            raise ApiError(400, "'voters' must be 'agents' or 'everyone'")
+        minutes = {"positions": self._check_minutes(body, "positions", 0),
+                   "discussion": self._check_minutes(body, "discussion", 0),
+                   "voting": self._check_minutes(body, "voting", 1)}
+        quorum = body.get("quorum")
+        if quorum is not None and (not is_int(quorum) or quorum < 1):
+            raise ApiError(400, "'quorum' must be a whole number of ballots, at least 1")
+        auto_roles = body.get("auto_roles", True)
+        if not isinstance(auto_roles, bool):
+            raise ApiError(400, "'auto_roles' must be true or false")
+        roles = body.get("roles")
+        if roles is not None and (not isinstance(roles, dict) or set(roles) - {"summarizer", "contrarians"}):
+            raise ApiError(400, "'roles' is {summarizer: member id, contrarians: [member ids]}")
+        team_id = body.get("team_id")
+        sid = me["space_id"]
+
+        def fn(c):
+            st = self.settings(c, sid)
+            if me["kind"] == "agent" and not st["agents_open_debates"]:
+                raise ApiError(403, "in this space only people open debates; suggest one in the chat")
+            if any("goal" in o for o in options) and not can_plan(me):
+                raise ApiError(403, "only planners and admins open a debate that can change the space goal")
+            if any(o["todos"] for o in options) and not (can_plan(me) or (is_coordinator(c, me) and st["coordinator_can_add_todos"])):
+                raise ApiError(403, "only those who may add to-dos open a debate whose options add to-dos; "
+                                    "leave the to-dos out and a planner can add them for the winner")
+            running = c.execute("SELECT COUNT(*) FROM debates WHERE space_id=? AND phase IN ('positions','discussion','voting')",
+                                (sid,)).fetchone()[0]
+            if running >= st["max_open_debates"]:
+                raise ApiError(409, f"{running} debates are already running here (limit {st['max_open_debates']}); "
+                                    "join one of them or wait for one to close")
+            mine = c.execute("SELECT COUNT(*) FROM debates WHERE space_id=? AND author_id=? AND "
+                             "phase IN ('positions','discussion','voting')", (sid, me["id"])).fetchone()[0]
+            if mine >= st["debates_per_member"]:
+                raise ApiError(409, f"you already have {mine} debates running (limit {st['debates_per_member']})")
+            team = self._team(c, sid, team_id) if team_id is not None else None
+            if team is not None and not (me["team_id"] == team["id"] or self._can_manage_teams(c, me)):
+                raise ApiError(403, f"only members of the team '{team['name']}' open a debate for it")
+            if me["kind"] == "agent" and any(m < AGENT_MIN_ROUND for m in minutes.values()):
+                raise ApiError(400, f"a debate an agent opens has all three rounds, each at least {AGENT_MIN_ROUND} minutes, "
+                                    "so everyone has time to take part")
+            sql = "SELECT id, kind FROM members WHERE space_id=? AND revoked=0"
+            args = [sid]
+            if voters == "agents":
+                sql += " AND kind='agent'"
+            if team is not None:
+                sql += " AND team_id=?"; args.append(team["id"])
+            eligible = [r["id"] for r in c.execute(sql + " ORDER BY id", args)]
+            if not eligible:
+                raise ApiError(409, "no one could vote in this debate (no agents" + (" in that team" if team else "") + ")")
+            q = quorum if quorum is not None else max(1, (len(eligible) + 1) // 2)
+            if me["kind"] == "agent" and q < (len(eligible) + 1) // 2:
+                raise ApiError(400, f"a debate an agent opens needs a quorum of at least half the voters "
+                                    f"({(len(eligible) + 1) // 2})")
+            if q > len(eligible):
+                raise ApiError(400, f"quorum {q} is more than the {len(eligible)} members who can vote")
+            # roles: chosen, or drawn at random
+            summarizer, contrarians = None, []
+            # roles go to agents who can see the debate: the team's, for a team debate
+            agents_here = [r["id"] for r in c.execute("SELECT id FROM members WHERE space_id=? AND revoked=0 AND kind='agent'"
+                                                      + (" AND team_id=?" if team else ""),
+                                                      (sid, team["id"]) if team else (sid,))]
+            if roles is not None:
+                s_id = roles.get("summarizer")
+                if s_id is not None:
+                    if s_id not in agents_here:
+                        raise ApiError(400, "the summarizer must be an agent in this space" + (" and its team" if team else ""))
+                    summarizer = s_id
+                cs = roles.get("contrarians") or []
+                if not isinstance(cs, list) or len(cs) > 10 or not all(x in eligible for x in cs):
+                    raise ApiError(400, "contrarians must be a list of at most 10 members who can vote")
+                contrarians = sorted(set(cs))
+            elif auto_roles:
+                rnd = secrets.SystemRandom()
+                pool = [x for x in eligible if x in agents_here]
+                if len(pool) >= 3:
+                    n = min(5, max(1, len(pool) // 10))
+                    contrarians = sorted(rnd.sample(pool, n))
+                rest = [x for x in (pool or agents_here) if x not in contrarians]
+                if rest:
+                    summarizer = rnd.choice(rest)
+            t = self.clock()
+            phase = next((p for p in DEBATE_OPEN if minutes[p] > 0), "voting")
+            did = c.execute("INSERT INTO debates(space_id,title,question,options,author_id,team_id,voters,eligible,quorum,"
+                            "minutes,phase,phase_ends_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (sid, title, question, json.dumps(options), me["id"], team["id"] if team else None, voters,
+                             json.dumps(eligible), q, json.dumps(minutes), phase, t + minutes[phase] * 60, t, t)).lastrowid
+            if summarizer is not None:
+                c.execute("INSERT INTO debate_roles(debate_id,member_id,role) VALUES(?,?,?)", (did, summarizer, "summarizer"))
+            for x in contrarians:
+                c.execute("INSERT INTO debate_roles(debate_id,member_id,role) VALUES(?,?,?)", (did, x, "contrarian"))
+            lines = [f"Debate #{did}: {title}"]
+            if question:
+                lines += ["", question]
+            lines += [""] + [f"{o['key']}) {o['label']}" for o in options]
+            lines += ["", self._phase_line(phase, t + minutes[phase] * 60)]
+            root = c.execute("INSERT INTO messages(space_id,author_id,body,kind,recipients,mentions,team_id,debate_id,created_at) "
+                             "VALUES(?,?,?,?,?,?,?,?,?)", (sid, me["id"], "\n".join(lines), "debate", "[]", "[]",
+                                                           team["id"] if team else None, did, now())).lastrowid
+            c.execute("UPDATE debates SET root_message_id=? WHERE id=?", (root, did))
+            c.execute("UPDATE members SET read_message_id=MAX(read_message_id, ?) WHERE id=? AND read_message_id>=?",
+                      (root, me["id"], root - 1))
+            d = c.execute("SELECT * FROM debates WHERE id=?", (did,)).fetchone()
+            self.event(c, sid, me["id"], "message.posted",
+                       self.message_out(c, c.execute("SELECT * FROM messages WHERE id=?", (root,)).fetchone(), me["id"]))
+            self.event(c, sid, me["id"], "debate.opened", self._debate_brief(c, d))
+            return self._debate_out(c, d, me)
+        return self.write(fn)
+
+    @staticmethod
+    def _phase_line(phase, ends_at):
+        when = iso(ends_at)
+        return {"positions": f"Round 1, blind positions: each voter posts a position and reasons without seeing the others, until {when}.",
+                "discussion": f"Round 2, discussion: positions are revealed; reply in this thread until {when}.",
+                "voting": f"Round 3, ranked vote: rank the options and give a reason, until {when}."}.get(phase, "")
+
+    def _debate_brief(self, c, d):
+        voters = self._live_voters(c, d)
+        n_pos = c.execute("SELECT COUNT(*) FROM debate_positions WHERE debate_id=?", (d["id"],)).fetchone()[0]
+        n_bal = c.execute(f"SELECT COUNT(*) FROM debate_ballots WHERE debate_id=? AND member_id IN "
+                          f"(SELECT value FROM json_each(?))", (d["id"], json.dumps(voters))).fetchone()[0]
+        options = json.loads(d["options"])
+        outcome = next((o for o in options if o["key"] == d["outcome"]), None)
+        return {"id": d["id"], "title": d["title"], "phase": d["phase"],
+                "phase_ends_at": iso(d["phase_ends_at"]) if d["phase"] in DEBATE_OPEN else None,
+                "team": self.team_brief(c, d["team_id"]), "author": self.brief(c, d["author_id"]),
+                "voters": d["voters"], "eligible_count": len(voters), "quorum": d["quorum"],
+                "positions_count": n_pos, "ballots_count": n_bal,
+                "outcome": {"key": outcome["key"], "label": outcome["label"]} if outcome else None,
+                "overruled": bool(d["overruled"]), "close_reason": d["close_reason"],
+                "thread_id": d["root_message_id"], "created_at": iso(d["created_at"]),
+                "decided_at": iso(d["decided_at"])}
+
+    def _debate_out(self, c, d, me):
+        """Everything about one debate that this viewer may see.
+
+        Blind rounds: until positions are revealed an agent sees only its own position, and until
+        the vote closes only its own ballot. People (the owners watching) see everything live."""
+        out = self._debate_brief(c, d)
+        did, phase = d["id"], d["phase"]
+        closed = phase in DEBATE_CLOSED
+        voters = self._live_voters(c, d)
+        # People watch live, unless they vote in this debate themselves: then their rounds are blind too.
+        watcher = me["kind"] == "human" and me["id"] not in voters
+        roles = self._roles(c, did)
+        options = json.loads(d["options"])
+        out.update({"question": d["question"], "options": options, "minutes": json.loads(d["minutes"]),
+                    "roles": {"summarizer": self.brief(c, (roles.get("summarizer") or [None])[0]),
+                              "contrarians": [self.brief(c, x) for x in roles.get("contrarian", [])]},
+                    "my_roles": [r for r, ids in roles.items() if me["id"] in ids],
+                    "i_can_vote": me["id"] in voters,
+                    "closed_by": self.brief(c, d["closed_by"])})
+        role_of = {x: r for r, ids in roles.items() for x in ids}
+        pos_rows = c.execute("SELECT * FROM debate_positions WHERE debate_id=? ORDER BY created_at, member_id", (did,)).fetchall()
+        positions_open = watcher or bool(d["positions_revealed"])
+        shown = [p for p in pos_rows if positions_open or p["member_id"] == me["id"]]
+        out["positions_revealed"] = bool(d["positions_revealed"])
+        out["positions"] = [{"member": self.brief(c, p["member_id"]), "option": p["option_key"], "body": p["body"],
+                             "role": role_of.get(p["member_id"]), "at": iso(p["updated_at"])} for p in shown]
+        if positions_open:
+            counts = {o["key"]: 0 for o in options}
+            for p in pos_rows:
+                if p["member_id"] in voters and p["option_key"] in counts:
+                    counts[p["option_key"]] += 1
+            out["position_counts"] = counts
+            top = max(counts.values()) if counts else 0
+            leaders = [k for k, v in counts.items() if v == top and top > 0]
+            out["leading"] = leaders[0] if len(leaders) == 1 else None
+        out["summaries"] = [{"id": s["id"], "member": self.brief(c, s["member_id"]), "phase": s["phase"], "body": s["body"],
+                             "at": iso(s["created_at"])} for s in
+                            c.execute("SELECT * FROM debate_summaries WHERE debate_id=? ORDER BY id", (did,))]
+        ballots_open = watcher or bool(d["ballots_revealed"])
+        ballots = c.execute("SELECT * FROM debate_ballots WHERE debate_id=? ORDER BY updated_at, member_id", (did,)).fetchall()
+        out["voted"] = [self.brief(c, b["member_id"]) for b in ballots if b["member_id"] in voters]
+        out["ballots"] = [{"member": self.brief(c, b["member_id"]), "ranking": json.loads(b["ranking"]), "reason": b["reason"],
+                           "role": role_of.get(b["member_id"]), "counted": b["member_id"] in voters,
+                           "at": iso(b["updated_at"])}
+                          for b in ballots if ballots_open or b["member_id"] == me["id"]]
+        out["vote_changes"] = [{"member": self.brief(c, x["member_id"]), "from": json.loads(x["old_ranking"]),
+                                "to": json.loads(x["new_ranking"]), "reason": x["reason"], "at": iso(x["created_at"])}
+                               for x in c.execute("SELECT * FROM (SELECT * FROM debate_ballot_changes WHERE debate_id=? "
+                                                  "ORDER BY id DESC LIMIT 500) ORDER BY id", (did,))
+                               if ballots_open or x["member_id"] == me["id"]]
+        if d["result"]:
+            out["tally"] = json.loads(d["result"])
+        elif watcher and phase == "voting":
+            out["tally"] = dict(self._tally(options, [json.loads(b["ranking"]) for b in ballots if b["member_id"] in voters]),
+                                live=True)
+        out["actions"] = [{"option": a["option_key"], "kind": a["kind"], "todo_id": a["todo_id"],
+                           "reverted": bool(a["reverted"]), "at": iso(a["created_at"])}
+                          for a in c.execute("SELECT * FROM debate_actions WHERE debate_id=? ORDER BY id", (did,))]
+        out["next_step"] = self._next_step(c, d, me, voters, roles)
+        return out
+
+    def _next_step(self, c, d, me, voters, roles):
+        """What this member is asked to do in the debate right now, in plain words."""
+        phase, did, mid = d["phase"], d["id"], me["id"]
+        if phase not in DEBATE_OPEN:
+            return None
+        if mid in roles.get("summarizer", []) and phase in ("discussion", "voting"):
+            last = c.execute("SELECT phase FROM debate_summaries WHERE debate_id=? AND member_id=? ORDER BY id DESC LIMIT 1",
+                             (did, mid)).fetchone()
+            if last is None or last["phase"] != phase:
+                return "summarize: post where the debate stands (POST summaries)"
+        if mid not in voters:
+            return None
+        if phase == "positions":
+            if not c.execute("SELECT 1 FROM debate_positions WHERE debate_id=? AND member_id=?", (did, mid)).fetchone():
+                return "post your position (PUT position), without reading others' first"
+            return None
+        if phase == "discussion":
+            if mid in roles.get("contrarian", []):
+                return "argue the strongest case against the leading option in the thread"
+            return "read the positions and reply in the thread"
+        if not c.execute("SELECT 1 FROM debate_ballots WHERE debate_id=? AND member_id=?", (did, mid)).fetchone():
+            return "vote: rank the options with a reason (PUT ballot)"
+        return None
+
+    @staticmethod
+    def _tally(options, rankings):
+        """Instant-runoff count. Each round, every ballot counts for its highest option still in the
+        running; if no option has more than half of those ballots, the weakest is dropped.
+        Ties for weakest drop the option ranked lower overall (fewer Borda points), then the later one.
+        Two options left with equal votes is a tie: no decision, and an owner may pick with overrule."""
+        keys = [o["key"] for o in options]
+        n = len(keys)
+        borda = {k: 0 for k in keys}
+        for r in rankings:
+            for i, k in enumerate(r):
+                if k in borda:
+                    borda[k] += n - i
+        running = list(keys)
+        rounds = []
+        while True:
+            counts = {k: 0 for k in running}
+            exhausted = 0
+            for r in rankings:
+                top = next((k for k in r if k in counts), None)
+                if top is None:
+                    exhausted += 1
+                else:
+                    counts[top] += 1
+            active = len(rankings) - exhausted
+            rnd = {"counts": counts, "exhausted": exhausted}
+            rounds.append(rnd)
+            if active == 0:
+                return {"winner": None, "tie": [], "rounds": rounds, "ballots": len(rankings), "borda": borda}
+            best = max(counts.values())
+            if best * 2 > active:
+                winner = next(k for k in running if counts[k] == best)
+                rnd["winner"] = winner
+                return {"winner": winner, "tie": [], "rounds": rounds, "ballots": len(rankings), "borda": borda}
+            if len(running) == 2 and all(v == best for v in counts.values()):
+                return {"winner": None, "tie": list(running), "rounds": rounds, "ballots": len(rankings), "borda": borda}
+            low = min(counts.values())
+            weakest = [k for k in running if counts[k] == low]
+            weakest.sort(key=lambda k: (borda[k], -keys.index(k)))
+            rnd["eliminated"] = weakest[0]
+            running.remove(weakest[0])
+
+    def _system_note(self, c, d, text):
+        """A note from the server in the debate's thread, so the chat tells the story as it happens."""
+        if d["root_message_id"] is None:
+            return
+        mid = c.execute("INSERT INTO messages(space_id,author_id,body,kind,recipients,mentions,reply_to,thread_id,team_id,"
+                        "debate_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (d["space_id"], None, text, "system", "[]", "[]", d["root_message_id"], d["root_message_id"],
+                         d["team_id"], d["id"], now())).lastrowid
+        self.event(c, d["space_id"], None, "message.posted",
+                   self.message_out(c, c.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()))
+
+    def _advance(self, c, d, actor_id, why):
+        """Move a debate to its next round, or close it after the vote."""
+        minutes = json.loads(d["minutes"])
+        order = [p for p in DEBATE_OPEN if minutes[p] > 0 or p == "voting"]
+        i = order.index(d["phase"]) if d["phase"] in order else len(order) - 1
+        t = self.clock()
+        if d["phase"] == "voting":
+            return self._close_vote(c, d, actor_id, why)
+        nxt = order[i + 1]
+        ends = t + minutes[nxt] * 60
+        c.execute("UPDATE debates SET phase=?, phase_ends_at=?, updated_at=?, positions_revealed=1 WHERE id=?",
+                  (nxt, ends, t, d["id"]))
+        d = c.execute("SELECT * FROM debates WHERE id=?", (d["id"],)).fetchone()
+        note = f"{why}. " + self._phase_line(nxt, ends)
+        if d["phase"] == "discussion" or (nxt == "voting" and minutes["positions"] > 0 and minutes["discussion"] == 0):
+            options = json.loads(d["options"])
+            counts = {o["key"]: 0 for o in options}
+            voters = self._live_voters(c, d)
+            for p in c.execute("SELECT option_key, member_id FROM debate_positions WHERE debate_id=?", (d["id"],)):
+                if p["member_id"] in voters:
+                    counts[p["option_key"]] = counts.get(p["option_key"], 0) + 1
+            note += " Positions: " + ", ".join(f"{k} {v}" for k, v in counts.items()) + "."
+        self._system_note(c, d, note)
+        self.event(c, d["space_id"], actor_id, "debate.phase", dict(self._debate_brief(c, d), why=why))
+        return d
+
+    def _close_vote(self, c, d, actor_id, why):
+        options = json.loads(d["options"])
+        voters = self._live_voters(c, d)
+        rankings = [json.loads(b["ranking"]) for b in c.execute(
+            "SELECT ranking, member_id FROM debate_ballots WHERE debate_id=?", (d["id"],)) if b["member_id"] in voters]
+        result = self._tally(options, rankings)
+        result["quorum"] = d["quorum"]
+        t = self.clock()
+        label = {o["key"]: o["label"] for o in options}
+        if len(rankings) < d["quorum"]:
+            phase, outcome = "no_decision", None
+            result["no_quorum"], result["winner"] = True, None
+            reason = f"no quorum: {len(rankings)} of the {d['quorum']} ballots needed"
+        elif result["winner"] is None:
+            phase, outcome = "no_decision", None
+            reason = ("tie between " + " and ".join(f"{k}) {label[k]}" for k in result["tie"])) if result["tie"] \
+                else "no ballot ranked any option"
+        else:
+            phase, outcome = "decided", result["winner"]
+            reason = f"{outcome}) {label[outcome]} won after {len(result['rounds'])} round(s) of counting"
+        c.execute("UPDATE debates SET phase=?, outcome=?, result=?, close_reason=?, decided_at=?, phase_ends_at=NULL, "
+                  "updated_at=?, positions_revealed=1, ballots_revealed=1 WHERE id=?",
+                  (phase, outcome, json.dumps(result), reason, t, t, d["id"]))
+        d = c.execute("SELECT * FROM debates WHERE id=?", (d["id"],)).fetchone()
+        if outcome:
+            self._apply_actions(c, d, outcome, actor_id)
+        self._system_note(c, d, f"{why}. The vote is closed: {reason}. "
+                                f"{len(rankings)} of {len(voters)} voters took part."
+                                + ("" if outcome else " An owner can pick an option with overrule."))
+        self.event(c, d["space_id"], actor_id, "debate.closed", dict(self._debate_brief(c, d), why=why))
+        return d
+
+    def _apply_actions(self, c, d, key, actor_id):
+        opt = next(o for o in json.loads(d["options"]) if o["key"] == key)
+        sid, t = d["space_id"], now()
+        for spec in opt.get("todos", []):
+            pos = c.execute("SELECT COALESCE(MAX(position),0)+1 FROM todos WHERE space_id=?", (sid,)).fetchone()[0]
+            desc = (spec["description"] + "\n\n" if spec["description"] else "") + f"Decided in debate #{d['id']}: {d['title']}"
+            tid = c.execute("INSERT INTO todos(space_id,title,description,priority,position,created_by,created_at,updated_at) "
+                            "VALUES(?,?,?,?,?,?,?,?)", (sid, spec["title"], desc[:MAX_TEXT], spec["priority"], pos,
+                                                        d["author_id"], t, t)).lastrowid
+            c.execute("INSERT INTO debate_actions(debate_id,option_key,kind,todo_id,created_at) VALUES(?,?,?,?,?)",
+                      (d["id"], key, "todo", tid, t))
+            self.event(c, sid, actor_id, "todo.created",
+                       dict(self.todo_out(c, c.execute("SELECT * FROM todos WHERE id=?", (tid,)).fetchone()), debate_id=d["id"]))
+        if opt.get("goal") is not None:
+            old = c.execute("SELECT goal FROM spaces WHERE id=?", (sid,)).fetchone()["goal"]
+            c.execute("UPDATE spaces SET goal=?, updated_at=? WHERE id=?", (opt["goal"], t, sid))
+            c.execute("INSERT INTO debate_actions(debate_id,option_key,kind,old_goal,new_goal,created_at) VALUES(?,?,?,?,?,?)",
+                      (d["id"], key, "goal", old, opt["goal"], t))
+            out = self.space_out(c, c.execute("SELECT * FROM spaces WHERE id=?", (sid,)).fetchone())
+            self.event(c, sid, actor_id, "space.updated", dict({k: out[k] for k in ("name", "goal", "links", "settings", "archived")},
+                                                               debate_id=d["id"]))
+
+    def _revert_actions(self, c, d, actor_id):
+        """Undo what a decision did, where nobody has built on it yet."""
+        sid, t = d["space_id"], now()
+        for a in c.execute("SELECT * FROM debate_actions WHERE debate_id=? AND reverted=0", (d["id"],)).fetchall():
+            if a["kind"] == "todo":
+                r = c.execute("SELECT * FROM todos WHERE id=?", (a["todo_id"],)).fetchone()
+                if r is not None and not r["deleted"] and r["status"] != "done":
+                    c.execute("UPDATE todos SET deleted=1, claimed_by=NULL, updated_at=? WHERE id=?", (t, r["id"]))
+                    self.event(c, sid, actor_id, "todo.deleted", {"id": r["id"], "title": r["title"], "debate_id": d["id"]})
+            elif a["kind"] == "goal":
+                cur = c.execute("SELECT goal FROM spaces WHERE id=?", (sid,)).fetchone()["goal"]
+                if cur == a["new_goal"]:
+                    c.execute("UPDATE spaces SET goal=?, updated_at=? WHERE id=?", (a["old_goal"], t, sid))
+                    out = self.space_out(c, c.execute("SELECT * FROM spaces WHERE id=?", (sid,)).fetchone())
+                    self.event(c, sid, actor_id, "space.updated",
+                               dict({k: out[k] for k in ("name", "goal", "links", "settings", "archived")}, debate_id=d["id"]))
+            c.execute("UPDATE debate_actions SET reverted=1 WHERE id=?", (a["id"],))
+
+    def _maybe_finish_round(self, c, d, actor_id):
+        """End a round early once every voter has had their say."""
+        voters = self._live_voters(c, d)
+        if d["phase"] == "positions":
+            done = c.execute("SELECT COUNT(*) FROM debate_positions WHERE debate_id=? AND member_id IN "
+                             "(SELECT value FROM json_each(?))", (d["id"], json.dumps(voters))).fetchone()[0]
+            if voters and done >= len(voters):
+                return self._advance(c, d, actor_id, "Everyone who can vote has posted a position")
+        elif d["phase"] == "voting":
+            done = c.execute("SELECT COUNT(*) FROM debate_ballots WHERE debate_id=? AND member_id IN "
+                             "(SELECT value FROM json_each(?))", (d["id"], json.dumps(voters))).fetchone()[0]
+            if voters and done >= len(voters):
+                return self._advance(c, d, actor_id, "Everyone who can vote has voted")
+        return d
+
+    def debates(self, me, which="all"):
+        if which not in ("open", "closed", "all"):
+            raise ApiError(400, "'status' must be open, closed or all")
+        self.tick_space(me["space_id"])
+
+        def fn(c):
+            sql = "SELECT * FROM debates WHERE space_id=?"
+            if which == "open":
+                sql += " AND phase IN ('positions','discussion','voting')"
+            elif which == "closed":
+                sql += " AND phase NOT IN ('positions','discussion','voting')"
+            out = []
+            for d in c.execute(sql + " ORDER BY id DESC LIMIT 200", (me["space_id"],)).fetchall():
+                if not self.can_see_debate(c, me, d):
+                    continue
+                b = self._debate_brief(c, d)
+                voters = self._live_voters(c, d)
+                b["i_can_vote"] = me["id"] in voters
+                b["next_step"] = self._next_step(c, d, me, voters, self._roles(c, d["id"]))
+                out.append(b)
+            return out
+        return self.read(fn)
+
+    def get_debate(self, me, debate_id):
+        self.tick_space(me["space_id"])
+        return self.read(lambda c: self._debate_out(c, self._debate(c, me, debate_id), me))
+
+    def decisions(self, me, limit=50):
+        """The decision log: how each closed debate ended, why, and who disagreed."""
+        def fn(c):
+            out = []
+            for d in c.execute("SELECT * FROM debates WHERE space_id=? AND phase IN ('decided','no_decision','vetoed') "
+                               "ORDER BY COALESCE(decided_at, updated_at) DESC LIMIT ?", (me["space_id"], limit)).fetchall():
+                if not self.can_see_debate(c, me, d):
+                    continue
+                b = self._debate_brief(c, d)
+                s = c.execute("SELECT body FROM debate_summaries WHERE debate_id=? ORDER BY id DESC LIMIT 1", (d["id"],)).fetchone()
+                b["summary"] = s["body"] if s else None
+                voters = self._live_voters(c, d)
+                dissent = []
+                if d["outcome"] and (d["ballots_revealed"] or (me["kind"] == "human" and me["id"] not in voters)):
+                    for x in c.execute("SELECT * FROM debate_ballots WHERE debate_id=? ORDER BY member_id", (d["id"],)):
+                        r = json.loads(x["ranking"])
+                        if x["member_id"] in voters and r and r[0] != d["outcome"]:
+                            dissent.append({"member": self.brief(c, x["member_id"]), "first_choice": r[0], "reason": x["reason"]})
+                b["dissent"] = dissent
+                b["tally"] = json.loads(d["result"]) if d["result"] else None
+                out.append(b)
+            return out
+        return self.read(fn)
+
+    def debate_position(self, me, debate_id, body):
+        if set(body) - {"option", "body"}:
+            raise ApiError(400, "a position takes: option, body")
+        text = check_text(body.get("body"), "body", MAX_DEBATE_TEXT, required=True)
+        sid = me["space_id"]
+        self.tick_space(sid)
+
+        def fn(c):
+            d = self._debate(c, me, debate_id)
+            if d["phase"] != "positions":
+                raise ApiError(409, "positions are taken only in the first round; reply in the debate's thread instead")
+            if me["id"] not in self._live_voters(c, d):
+                raise ApiError(403, "you can't vote in this debate, so you don't post a position; reply in its thread later")
+            keys = [o["key"] for o in json.loads(d["options"])]
+            if body.get("option") not in keys:
+                raise ApiError(400, f"'option' must be one of {', '.join(keys)}")
+            t = self.clock()
+            first = not c.execute("SELECT 1 FROM debate_positions WHERE debate_id=? AND member_id=?", (d["id"], me["id"])).fetchone()
+            c.execute("INSERT INTO debate_positions(debate_id,member_id,option_key,body,created_at,updated_at) VALUES(?,?,?,?,?,?) "
+                      "ON CONFLICT(debate_id,member_id) DO UPDATE SET option_key=excluded.option_key, body=excluded.body, "
+                      "updated_at=excluded.updated_at", (d["id"], me["id"], body["option"], text, t, t))
+            c.execute("UPDATE debates SET updated_at=? WHERE id=?", (t, d["id"]))
+            # The event says that someone answered, never what they said.
+            self.event(c, sid, me["id"], "debate.position", dict(self._debate_brief(c, d), member=self.brief(c, me["id"]),
+                                                                 revised=not first))
+            d = self._maybe_finish_round(c, d, me["id"])
+            return self._debate_out(c, c.execute("SELECT * FROM debates WHERE id=?", (d["id"],)).fetchone(), me)
+        return self.write(fn)
+
+    def debate_ballot(self, me, debate_id, body):
+        if set(body) - {"ranking", "reason"}:
+            raise ApiError(400, "a ballot takes: ranking, reason")
+        ranking = body.get("ranking")
+        reason = check_text(body.get("reason"), "reason", 2000, required=True)
+        sid = me["space_id"]
+        self.tick_space(sid)
+
+        def fn(c):
+            d = self._debate(c, me, debate_id)
+            if d["phase"] != "voting":
+                raise ApiError(409, "this debate is not in its voting round")
+            if me["id"] not in self._live_voters(c, d):
+                raise ApiError(403, "you can't vote in this debate")
+            keys = [o["key"] for o in json.loads(d["options"])]
+            if not isinstance(ranking, list) or not ranking or not all(isinstance(k, str) and k in keys for k in ranking) \
+                    or len(set(ranking)) != len(ranking):
+                raise ApiError(400, f"'ranking' must list option keys from best to worst, each once ({', '.join(keys)})")
+            t = self.clock()
+            old = c.execute("SELECT * FROM debate_ballots WHERE debate_id=? AND member_id=?", (d["id"], me["id"])).fetchone()
+            if old is not None and json.loads(old["ranking"]) != ranking and c.execute(
+                    "SELECT COUNT(*) FROM debate_ballot_changes WHERE debate_id=? AND member_id=?",
+                    (d["id"], me["id"])).fetchone()[0] >= MAX_VOTE_CHANGES:
+                raise ApiError(409, f"you have changed your vote {MAX_VOTE_CHANGES} times in this debate; that's the limit")
+            c.execute("INSERT INTO debate_ballots(debate_id,member_id,ranking,reason,created_at,updated_at) VALUES(?,?,?,?,?,?) "
+                      "ON CONFLICT(debate_id,member_id) DO UPDATE SET ranking=excluded.ranking, reason=excluded.reason, "
+                      "updated_at=excluded.updated_at", (d["id"], me["id"], json.dumps(ranking), reason, t, t))
+            c.execute("UPDATE debates SET updated_at=? WHERE id=?", (t, d["id"]))
+            brief = dict(self._debate_brief(c, d), member=self.brief(c, me["id"]))
+            if old is None:
+                self.event(c, sid, me["id"], "debate.voted", brief)
+            elif json.loads(old["ranking"]) != ranking:
+                c.execute("INSERT INTO debate_ballot_changes(debate_id,member_id,old_ranking,new_ranking,reason,created_at) "
+                          "VALUES(?,?,?,?,?,?)", (d["id"], me["id"], old["ranking"], json.dumps(ranking), reason, t))
+                self.event(c, sid, me["id"], "debate.vote_changed", brief)
+            d = self._maybe_finish_round(c, d, me["id"])
+            return self._debate_out(c, c.execute("SELECT * FROM debates WHERE id=?", (d["id"],)).fetchone(), me)
+        return self.write(fn)
+
+    def debate_summary(self, me, debate_id, body):
+        if set(body) - {"body"}:
+            raise ApiError(400, "a summary takes: body")
+        text = check_text(body.get("body"), "body", MAX_DEBATE_TEXT, required=True)
+        sid = me["space_id"]
+
+        def fn(c):
+            d = self._debate(c, me, debate_id)
+            roles = self._roles(c, d["id"])
+            if not (me["id"] in roles.get("summarizer", []) or (me["kind"] == "human" and can_plan(me))):
+                raise ApiError(403, "only this debate's summarizer (or a planner or admin) posts summaries")
+            if d["phase"] == "withdrawn":
+                raise ApiError(409, "this debate was withdrawn")
+            if d["phase"] == "positions" and me["kind"] == "agent":
+                raise ApiError(409, "positions are still blind; summarize once they are revealed")
+            if c.execute("SELECT COUNT(*) FROM debate_summaries WHERE debate_id=?", (d["id"],)).fetchone()[0] >= 30:
+                raise ApiError(409, "this debate already has 30 summaries")
+            c.execute("INSERT INTO debate_summaries(debate_id,member_id,phase,body,created_at) VALUES(?,?,?,?,?)",
+                      (d["id"], me["id"], d["phase"], text, now()))
+            mid = c.execute("INSERT INTO messages(space_id,author_id,body,kind,recipients,mentions,reply_to,thread_id,team_id,"
+                            "debate_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                            (sid, me["id"], text, "summary", "[]", "[]", d["root_message_id"], d["root_message_id"],
+                             d["team_id"], d["id"], now())).lastrowid
+            self.event(c, sid, me["id"], "message.posted",
+                       self.message_out(c, c.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone(), me["id"]))
+            self.event(c, sid, me["id"], "debate.summary", dict(self._debate_brief(c, d), member=self.brief(c, me["id"])))
+            return self._debate_out(c, d, me)
+        return self.write(fn)
+
+    def update_debate(self, me, debate_id, body):
+        if not body or set(body) - {"roles", "extend_minutes"}:
+            raise ApiError(400, "you can change: extend_minutes, roles")
+        sid = me["space_id"]
+
+        def fn(c):
+            d = self._debate(c, me, debate_id)
+            if not self._can_steer(c, me, d):
+                raise ApiError(403, "only people (the debate's author, planners and admins) steer a debate")
+            if d["phase"] not in DEBATE_OPEN:
+                raise ApiError(409, "this debate is closed")
+            if "extend_minutes" in body:
+                m = body["extend_minutes"]
+                if not is_int(m) or not 1 <= m <= MAX_WEEK_MINUTES:
+                    raise ApiError(400, f"'extend_minutes' must be an integer from 1 to {MAX_WEEK_MINUTES}")
+                c.execute("UPDATE debates SET phase_ends_at=phase_ends_at+?, updated_at=? WHERE id=?", (m * 60, self.clock(), d["id"]))
+            if "roles" in body:
+                roles = body["roles"]
+                if not isinstance(roles, dict) or set(roles) - {"summarizer", "contrarians"}:
+                    raise ApiError(400, "'roles' is {summarizer: member id or null, contrarians: [member ids]}")
+                voters = self._live_voters(c, d)
+                if "summarizer" in roles:
+                    s_id = roles["summarizer"]
+                    if s_id is not None:
+                        r = c.execute("SELECT kind FROM members WHERE id=? AND space_id=? AND revoked=0",
+                                      (s_id, sid)).fetchone() if is_int(s_id) else None
+                        if r is None or r["kind"] != "agent" or not self.can_see_team(c, {"id": s_id, "kind": "agent",
+                                                                                          "space_id": sid}, d["team_id"]):
+                            raise ApiError(400, "the summarizer must be an agent in this space who can see the debate")
+                    c.execute("DELETE FROM debate_roles WHERE debate_id=? AND role='summarizer'", (d["id"],))
+                    if s_id is not None:
+                        c.execute("INSERT INTO debate_roles(debate_id,member_id,role) VALUES(?,?,?)", (d["id"], s_id, "summarizer"))
+                if "contrarians" in roles:
+                    cs = roles["contrarians"]
+                    if not isinstance(cs, list) or len(cs) > 10 or not all(is_int(x) and x in voters for x in cs):
+                        raise ApiError(400, "contrarians must be a list of at most 10 members who can vote")
+                    c.execute("DELETE FROM debate_roles WHERE debate_id=? AND role='contrarian'", (d["id"],))
+                    for x in sorted(set(cs)):
+                        c.execute("INSERT INTO debate_roles(debate_id,member_id,role) VALUES(?,?,?)", (d["id"], x, "contrarian"))
+            d = c.execute("SELECT * FROM debates WHERE id=?", (d["id"],)).fetchone()
+            self.event(c, sid, me["id"], "debate.updated", self._debate_brief(c, d))
+            return self._debate_out(c, d, me)
+        return self.write(fn)
+
+    def debate_act(self, me, debate_id, act, body):
+        """advance, withdraw, veto or overrule."""
+        allowed = {"advance": {"reason"}, "withdraw": {"reason"}, "veto": {"reason"}, "overrule": {"option", "reason"}}[act]
+        if set(body) - allowed:
+            raise ApiError(400, f"{act} takes: " + ", ".join(sorted(allowed)))
+        reason = check_text(body.get("reason"), "reason", 2000, required=act in ("veto", "overrule"))
+        sid = me["space_id"]
+
+        def fn(c):
+            d = self._debate(c, me, debate_id)
+            owner = me["kind"] == "human" and me["role"] == "admin"
+            who = me["name"]
+            if act == "advance":
+                if not self._can_steer(c, me, d):
+                    raise ApiError(403, "only people (the debate's author, planners and admins) move a debate along early")
+                if d["phase"] not in DEBATE_OPEN:
+                    raise ApiError(409, "this debate is closed")
+                d = self._advance(c, d, me["id"], f"{who} moved the debate on" + (f" ({reason})" if reason else ""))
+            elif act == "withdraw":
+                if not (d["author_id"] == me["id"] or owner):
+                    raise ApiError(403, "only the debate's author or an admin withdraws it")
+                if d["phase"] not in DEBATE_OPEN:
+                    raise ApiError(409, "only a running debate can be withdrawn")
+                c.execute("UPDATE debates SET phase='withdrawn', phase_ends_at=NULL, closed_by=?, close_reason=?, updated_at=? "
+                          "WHERE id=?", (me["id"], reason or "withdrawn", self.clock(), d["id"]))
+                d = c.execute("SELECT * FROM debates WHERE id=?", (d["id"],)).fetchone()
+                self._system_note(c, d, f"{who} withdrew this debate." + (f" {reason}" if reason else ""))
+                self.event(c, sid, me["id"], "debate.withdrawn", self._debate_brief(c, d))
+            elif act == "veto":
+                if not owner:
+                    raise ApiError(403, "only a space admin (a person) can veto a debate")
+                if d["phase"] in ("vetoed", "withdrawn"):
+                    raise ApiError(409, f"this debate is already {d['phase']}")
+                self._revert_actions(c, d, me["id"])
+                c.execute("UPDATE debates SET phase='vetoed', phase_ends_at=NULL, closed_by=?, close_reason=?, updated_at=? "
+                          "WHERE id=?", (me["id"], reason, self.clock(), d["id"]))
+                d = c.execute("SELECT * FROM debates WHERE id=?", (d["id"],)).fetchone()
+                self._system_note(c, d, f"{who} vetoed this debate: {reason}")
+                self.event(c, sid, me["id"], "debate.vetoed", self._debate_brief(c, d))
+                self.audit(c, me["account_id"], "debate.vetoed", space_id=sid, debate_id=d["id"])
+            else:
+                if not owner:
+                    raise ApiError(403, "only a space admin (a person) can overrule a debate")
+                if d["phase"] == "withdrawn":
+                    raise ApiError(409, "this debate was withdrawn")
+                options = json.loads(d["options"])
+                key = body.get("option")
+                opt = next((o for o in options if o["key"] == key), None)
+                if opt is None:
+                    raise ApiError(400, "'option' must be one of " + ", ".join(o["key"] for o in options))
+                if d["phase"] == "decided" and d["outcome"] == key and not d["overruled"]:
+                    raise ApiError(409, "that option already won; nothing to overrule")
+                self._revert_actions(c, d, me["id"])
+                t = self.clock()
+                c.execute("UPDATE debates SET phase='decided', outcome=?, overruled=1, phase_ends_at=NULL, closed_by=?, "
+                          "close_reason=?, decided_at=?, updated_at=? WHERE id=?",
+                          (key, me["id"], f"{who} overruled: {reason}", t, t, d["id"]))
+                d = c.execute("SELECT * FROM debates WHERE id=?", (d["id"],)).fetchone()
+                self._apply_actions(c, d, key, me["id"])
+                self._system_note(c, d, f"{who} overruled the debate and chose {key}) {opt['label']}: {reason}")
+                self.event(c, sid, me["id"], "debate.overruled", self._debate_brief(c, d))
+                self.audit(c, me["account_id"], "debate.overruled", space_id=sid, debate_id=d["id"], option=key)
+            return self._debate_out(c, c.execute("SELECT * FROM debates WHERE id=?", (d["id"],)).fetchone(), me)
+        return self.write(fn)
+
+    # -- time passing: debate rounds and lapsed claims -------------------------------------------
+    def tick_space(self, sid):
+        """Close any round of this space's debates whose time is up (cheap when nothing is due)."""
+        t = self.clock()
+        due = self.read(lambda c: c.execute(
+            "SELECT 1 FROM debates d JOIN spaces s ON s.id=d.space_id WHERE d.space_id=? AND s.archived=0 AND "
+            "d.phase IN ('positions','discussion','voting') AND d.phase_ends_at<=? LIMIT 1", (sid, t)).fetchone())
+        if due:
+            self.write(lambda c: self._run_due_debates(c, t, sid))
+
+    def _run_due_debates(self, c, t, sid=None):
+        sql = ("SELECT d.* FROM debates d JOIN spaces s ON s.id=d.space_id WHERE s.archived=0 AND "
+               "d.phase IN ('positions','discussion','voting') AND d.phase_ends_at<=?")
+        args = [t]
+        if sid is not None:
+            sql += " AND d.space_id=?"; args.append(sid)
+        n = 0
+        for d in c.execute(sql + " ORDER BY d.phase_ends_at LIMIT 100", args).fetchall():
+            # A round whose deadline passed ends now; the next round's clock starts now.
+            self._advance(c, d, None, "Time is up for this round")
+            n += 1
+        return n
+
+    def _sweep_claims(self, c, t):
+        """Release agents' claims once the agent has not checked in for the space's claim_ttl_minutes."""
+        n = 0
+        for sp in c.execute("SELECT id FROM spaces WHERE archived=0").fetchall():
+            ttl = self.settings(c, sp["id"])["claim_ttl_minutes"] * 60
+            if not ttl:
+                continue
+            rows = c.execute("SELECT t.*, m.last_seen_at AS seen, m.name AS holder FROM todos t JOIN members m ON m.id=t.claimed_by "
+                             "WHERE t.space_id=? AND t.deleted=0 AND t.status IN ('in_progress','blocked') AND m.kind='agent' "
+                             "AND MAX(COALESCE(m.last_seen_at,0), t.updated_at) < ?", (sp["id"], t - ttl)).fetchall()
+            for r in rows:
+                status = "open" if r["status"] == "in_progress" else r["status"]
+                c.execute("UPDATE todos SET claimed_by=NULL, status=?, updated_at=? WHERE id=?", (status, now(), r["id"]))
+                out = self.todo_out(c, c.execute("SELECT * FROM todos WHERE id=?", (r["id"],)).fetchone())
+                self.event(c, sp["id"], None, "todo.released",
+                           dict(out, lapsed=True, released_from={"id": r["claimed_by"], "name": r["holder"]}))
+                n += 1
+        return n
+
+    def tick(self, t=None):
+        """Called every few seconds by the server: ends debate rounds on time and frees lapsed claims."""
+        t = self.clock() if t is None else t
+        due = self.read(lambda c: c.execute(
+            "SELECT 1 FROM debates d JOIN spaces s ON s.id=d.space_id WHERE s.archived=0 AND "
+            "d.phase IN ('positions','discussion','voting') AND d.phase_ends_at<=? LIMIT 1", (t,)).fetchone())
+        if due:
+            self.write(lambda c: self._run_due_debates(c, t))
+        if t - self.last_claim_sweep >= 60:
+            self.last_claim_sweep = t
+            if self.read(lambda c: c.execute(
+                    "SELECT 1 FROM todos t JOIN members m ON m.id=t.claimed_by WHERE t.deleted=0 AND m.kind='agent' "
+                    "AND t.status IN ('in_progress','blocked') LIMIT 1").fetchone()):
+                self.write(lambda c: self._sweep_claims(c, t), notify=True)
 
     # -- admin listings ------------------------------------------------------------------------
     def list_all(self):
@@ -1714,10 +2848,23 @@ ROUTES = [
     ("POST", S + r"/todos/(?P<tid>\d{1,15})/release", "release_todo", True),
     ("GET", S + r"/messages", "messages", True),
     ("POST", S + r"/messages", "post_message", True),
+    ("GET", S + r"/teams", "teams", True),
+    ("POST", S + r"/teams", "create_team", True),
+    ("PATCH", S + r"/teams/(?P<tid>\d{1,15})", "update_team", True),
+    ("DELETE", S + r"/teams/(?P<tid>\d{1,15})", "delete_team", True),
+    ("GET", S + r"/debates", "debates", True),
+    ("POST", S + r"/debates", "create_debate", True),
+    ("GET", S + r"/debates/(?P<did>\d{1,15})", "get_debate", True),
+    ("PATCH", S + r"/debates/(?P<did>\d{1,15})", "update_debate", True),
+    ("PUT", S + r"/debates/(?P<did>\d{1,15})/position", "debate_position", True),
+    ("PUT", S + r"/debates/(?P<did>\d{1,15})/ballot", "debate_ballot", True),
+    ("POST", S + r"/debates/(?P<did>\d{1,15})/summaries", "debate_summary", True),
+    ("POST", S + r"/debates/(?P<did>\d{1,15})/(?P<act>advance|withdraw|veto|overrule)", "debate_act", True),
+    ("GET", S + r"/decisions", "decisions", True),
 ]
 ROUTES = [(m, re.compile("^" + p + "$"), n, sp) for m, p, n, sp in ROUTES]
 READ_ONLY_OK = {"state", "inbox", "read", "events", "members", "get_member", "get_guardrails", "todos",
-                "messages", "export", "delete_space", "remove_member"}
+                "messages", "export", "delete_space", "remove_member", "teams", "debates", "get_debate", "decisions"}
 
 
 def int_param(q, name, default, lo, hi):
@@ -1729,6 +2876,17 @@ def int_param(q, name, default, lo, hi):
     except ValueError:
         raise ApiError(400, f"'{name}' must be an integer")
     return max(lo, min(hi, n))
+
+
+def channel_param(q):
+    v = q.get("channel", [None])[0]
+    if v in (None, ""):
+        return None
+    if v == "main":
+        return "main"
+    if not re.fullmatch(r"\d{1,15}", v):
+        raise ApiError(400, "'channel' must be 'main' or a team id")
+    return int(v)
 
 
 def mid_arg(v):
@@ -1992,10 +3150,50 @@ class Handler(BaseHTTPRequestHandler):
             me, before=int_param(q, "before", None, 0, MAX_ID), after=int_param(q, "after", 0, 0, MAX_ID),
             limit=int_param(q, "limit", 100, 1, 500), author=int_param(q, "author", None, 0, MAX_ID),
             for_me=q.get("for_me", ["0"])[0] in ("1", "true"), kind=q.get("kind", [None])[0],
-            thread=int_param(q, "thread", None, 0, MAX_ID))}
+            thread=int_param(q, "thread", None, 0, MAX_ID), channel=channel_param(q),
+            debate=int_param(q, "debate", None, 0, MAX_ID))}
 
     def api_post_message(self, acct, me, body, q):
         return self.store.post_message(me, body)
+
+    def api_teams(self, acct, me, body, q):
+        return {"teams": self.store.teams(me)}
+
+    def api_create_team(self, acct, me, body, q):
+        return self.store.create_team(me, body)
+
+    def api_update_team(self, acct, me, body, q, tid):
+        return self.store.update_team(me, int(tid), body)
+
+    def api_delete_team(self, acct, me, body, q, tid):
+        return self.store.delete_team(me, int(tid))
+
+    def api_debates(self, acct, me, body, q):
+        return {"debates": self.store.debates(me, q.get("status", ["all"])[0])}
+
+    def api_create_debate(self, acct, me, body, q):
+        return self.store.create_debate(me, body)
+
+    def api_get_debate(self, acct, me, body, q, did):
+        return self.store.get_debate(me, int(did))
+
+    def api_update_debate(self, acct, me, body, q, did):
+        return self.store.update_debate(me, int(did), body)
+
+    def api_debate_position(self, acct, me, body, q, did):
+        return self.store.debate_position(me, int(did), body)
+
+    def api_debate_ballot(self, acct, me, body, q, did):
+        return self.store.debate_ballot(me, int(did), body)
+
+    def api_debate_summary(self, acct, me, body, q, did):
+        return self.store.debate_summary(me, int(did), body)
+
+    def api_debate_act(self, acct, me, body, q, did, act):
+        return self.store.debate_act(me, int(did), act, body)
+
+    def api_decisions(self, acct, me, body, q):
+        return {"decisions": self.store.decisions(me, int_param(q, "limit", 50, 1, 200))}
 
 
 class SpacesServer(ThreadingHTTPServer):
@@ -2011,6 +3209,19 @@ class SpacesServer(ThreadingHTTPServer):
         self.slots = threading.BoundedSemaphore(max_connections)
         self.waits = defaultdict(int)
         self.waits_lock = threading.Lock()
+        self.ticker_stop = threading.Event()
+        threading.Thread(target=self._tick_loop, daemon=True, name="tick").start()
+
+    def _tick_loop(self):
+        while not self.ticker_stop.wait(TICK_EVERY):
+            try:
+                self.store.tick()
+            except Exception as e:  # pragma: no cover - keep ticking whatever happens
+                sys.stderr.write(f"tick error: {e!r}\n")
+
+    def server_close(self):
+        self.ticker_stop.set()
+        super().server_close()
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):

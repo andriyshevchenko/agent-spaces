@@ -75,3 +75,23 @@ a { color:var(--accent); }
 details summary { cursor:pointer; font-size:12px; color:var(--muted); }
 table.kv td { padding:2px 8px 2px 0; font-size:13px; }
 table.kv input { width:90px; }
+/* teams and debates */
+.team { border-top:1px solid var(--line); padding:6px 0; display:flex; flex-direction:column; gap:3px; }
+.team:first-child { border-top:0; }
+#debate-list li.sel { background:var(--hi); border-radius:6px; padding-left:6px; }
+.linkish.big { font-size:14px; font-weight:600; text-align:left; }
+.debate { border-top:2px solid var(--accent); margin-top:10px; padding-top:8px; display:flex; flex-direction:column; gap:6px; }
+.debate .dtitle { font-size:15px; margin:0; color:var(--text); }
+.opts li { padding:4px 0 4px 8px; border-left:3px solid var(--line); margin:4px 0; }
+.opts li.win { border-left-color:var(--ok); }
+.badge.ph-positions, .badge.ph-discussion, .badge.ph-voting { background:var(--accent); color:#fff; border-color:var(--accent); }
+.badge.ph-decided { color:var(--ok); border-color:var(--ok); }
+.badge.ph-vetoed, .badge.ph-no_decision { color:var(--bad); border-color:var(--bad); }
+.badge.role { color:var(--agent); border-color:var(--agent); }
+.tally .tk { min-width:140px; font-size:13px; }
+.tally meter { flex:1; min-width:80px; height:14px; }
+.rank { display:inline-block; width:34px; font-size:12px; color:var(--muted); }
+input.num { width:80px; flex:0 0 auto; min-width:0; }
+ol.small { font-size:12px; padding-left:20px; margin:4px 0; }
+.msg.debate { border-left:3px solid var(--accent); }
+.msg.system { font-size:13px; color:var(--muted); }
