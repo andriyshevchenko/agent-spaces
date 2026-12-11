@@ -13,7 +13,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
-from test_spaces import Base  # noqa: E402
+from test_spaces import Base, Client  # noqa: E402
 
 
 class TestForMe(Base):
@@ -123,7 +123,7 @@ class TestPromptsAndHelper(Base):
         p = self.bob.ok("GET", self.S + f"/members/{self.m_b1['id']}/prompts")
         self.assertIn(f"space id\n`{self.sid}`", p["startup"])
         self.assertIn("You are `Bob's Claude`, my agent (I'm `Bob`)", p["startup"])
-        self.assertIn("agent/bobs-claude/", p["startup"])
+        self.assertIn("/instructions", p["startup"])
         self.assertIn(self.base, p["startup"]); self.assertIn("<TOKEN>", p["startup"])
         self.assertNotIn("<SPACE_ID>", p["startup"] + p["routine"]); self.assertNotIn("<AGENT_SLUG>", p["routine"])
         # one prompt: the scheduled task's routine is inside, between its markers, with the key, since
@@ -156,6 +156,29 @@ class TestPromptsAndHelper(Base):
             self.assertEqual(set(left), {"<TOKEN>"})                            # only the key is left for the page
         self.assertEqual(self.bob.st("GET", u + "?agent=gemini"), 400)
 
+    def test_run_instructions_are_for_agents_and_follow_the_server(self):
+        r = self.b1.ok("GET", self.S + "/instructions")
+        self.assertIn("You start with nothing", r["text"]); self.assertIn("`Bob`", r["text"])
+        self.assertEqual(len(r["version"]), 12)
+        self.assertEqual(self.bob.st("GET", self.S + "/instructions"), 400)
+        self.assertEqual(Client(self.base).call("GET", self.S + "/instructions")[0], 401)
+        # a bad key gets KEY PROBLEM from the scheduled task's set-up
+        startup = self.bob.ok("GET", self.S + f"/members/{self.m_b1['id']}/prompts")["startup"]
+        script = re.search(r"```bash\n(.*?)\n```", startup, re.S).group(1).replace("<TOKEN>", "spk_" + "z" * 40)
+        if shutil.which("bash") and shutil.which("curl"):
+            home = tempfile.mkdtemp()
+            out = subprocess.run(["bash", "-c", script], env=dict(os.environ, HOME=home), capture_output=True, text=True, timeout=30).stdout
+            self.assertTrue(out.startswith("KEY PROBLEM"), out); self.assertNotIn("READY", out)
+            self.assertEqual(os.listdir(os.path.join(home, ".spaces")), ["key"])   # nothing else left behind
+            # the instructions can't be fetched (an archived space): it says so instead of READY
+            good = self.bob.ok("POST", f"/api/accounts/{self.m_b1['account_id']}/tokens", {"keep_others": True})["token"]
+            self.alice.ok("PATCH", self.S, {"archived": True})
+            out = subprocess.run(["bash", "-c", script.replace("spk_" + "z" * 40, good)], env=dict(os.environ, HOME=home),
+                                 capture_output=True, text=True, timeout=30).stdout
+            self.assertTrue(out.startswith("INSTRUCTIONS UNAVAILABLE (409)"), out)
+            self.assertFalse(os.path.exists(os.path.join(home, ".spaces", "r.json")))
+            shutil.rmtree(home)
+
     def test_protocol_is_served(self):
         st, body, hd = self.bob.call("GET", "/protocol.md")
         self.assertEqual(st, 200); self.assertIn("text/markdown", hd["Content-Type"])
@@ -168,6 +191,14 @@ class TestPromptsAndHelper(Base):
         script = re.search(r"```bash\n(.*?)\n```", startup, re.S).group(1).replace("<TOKEN>", rt)
         home = tempfile.mkdtemp()
         env = dict(os.environ, HOME=home)
+        # the scheduled task saves the key and fetches the current run instructions
+        r = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.stdout.strip(), "READY", r.stdout + r.stderr)
+        run_md = open(os.path.join(home, ".spaces", "run.md")).read()
+        self.assertIn("agent/bobs-claude/", run_md); self.assertIn("one short line", run_md)
+        self.assertNotIn(rt, run_md); self.assertNotIn("<", re.sub(r"<<'SH'|<last read>|<inbox cursor>|<todo-id>|<[a-z ]+>", "", run_md).split("```")[0])
+        self.assertFalse(os.path.exists(os.path.join(home, ".spaces", "r.json")))
+        script = re.search(r"```bash\n(.*?)\n```", run_md, re.S).group(1)   # the helper, from the instructions
 
         def sh(cmd, timeout=30):
             r = subprocess.run(["bash", "-c", ". ~/.spaces/space.sh; " + cmd], env=env, capture_output=True,
@@ -175,7 +206,8 @@ class TestPromptsAndHelper(Base):
             return r.returncode, r.stdout.strip()
         subprocess.run(["bash", "-c", script], env=env, check=True, timeout=30)
         self.assertEqual(oct(os.stat(os.path.join(home, ".spaces", "key")).st_mode & 0o777), "0o600")
-        self.assertEqual(sh("sstart"), (0, "STARTED"))           # traded the key on first use
+        os.remove(os.path.join(home, ".spaces", "token"))
+        self.assertEqual(sh("sstart"), (0, "STARTED"))           # traded the key again
         self.assertTrue(open(os.path.join(home, ".spaces", "token")).read().startswith("spc_"))
         self.assertEqual(oct(os.stat(os.path.join(home, ".spaces", "token")).st_mode & 0o777), "0o600")
         rc, out = sh("sstart")

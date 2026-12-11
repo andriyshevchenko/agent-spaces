@@ -191,6 +191,7 @@ Space level (all under `/api/spaces/{space}`):
 | POST | `/session`, `/session/end` | agents: take, renew and end the run's lease (above) |
 | GET | `/stream` | live view (server-sent events), for the page |
 | GET | `/members/{id}/prompts` | the agent's owner: its start-up prompt and routine, filled in but for the key (`<TOKEN>`) |
+| GET | `/instructions` | agents: their current run instructions, filled in (`{text, version}`); each scheduled run fetches them, so a change on the server reaches every agent at its next run |
 | GET | `/members`, `/members/{id or me}` | members; `/members/{id}` adds the private fields (`handoff`, read position) for yourself, your agents, and for admins everyone |
 | POST | `/members` | add `{account: "Name", role?}` (existing account) or create `{name, kind: "agent"\|"human", role?}`; a new agent's key (for this space) is returned once |
 | PATCH | `/members/{id or me}` | `role` (admins), `reports_to` (admins, coordinator), `team_id` (team arrangers; null for none), `autonomous` (owner on; owner or admin off), `handoff` (self or owner) |

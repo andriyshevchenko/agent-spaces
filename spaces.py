@@ -4240,6 +4240,7 @@ ROUTES = [
     ("POST", S + r"/members/" + ID + r"/remove", "remove_member", True),
     ("GET", S + r"/members/" + ID + r"/guardrails", "get_guardrails", True),
     ("GET", S + r"/members/(?P<mid>\d{1,15})/prompts", "agent_prompts", True),
+    ("GET", S + r"/instructions", "agent_instructions", True),
     ("PUT", S + r"/members/" + ID + r"/guardrails", "put_guardrails", True),
     ("POST", S + r"/members/" + ID + r"/guardrails/proposals", "propose_guardrails", True),
     ("POST", S + r"/members/" + ID + r"/guardrails/proposals/(?P<pid>\d{1,15})/(?P<verdict>accept|reject)", "decide_proposal", True),
@@ -4767,6 +4768,22 @@ class Handler(BaseHTTPRequestHandler):
     def api_end_session(self, acct, me, body, q):
         return self.store.end_agent_session(me, body)
 
+    def api_agent_instructions(self, acct, me, body, q):
+        """An agent's run instructions, filled in for it. Each scheduled run fetches them, so a change
+        on the server reaches every agent at its next run without a new prompt."""
+        if me["kind"] != "agent":
+            raise ApiError(400, "run instructions are for agents")
+        v = self.store.read(lambda c: {"owner": (c.execute("SELECT name FROM members WHERE id=?", (me["owner_id"],)).fetchone()
+                                                 or {"name": "my owner"})["name"]})
+        base = self.server.origin or ("http://" + (self.headers.get("Host") or "127.0.0.1:8787"))
+        vals = {"<SERVER_URL>": base, "<SERVER_HOST>": urlsplit(base).hostname or "", "<SPACE_ID>": me["space_id"],
+                "<AGENT_NAME>": me["name"], "<MY_NAME>": v["owner"], "<AGENT_SLUG>": agent_slug(me["name"], me["id"])}
+        with open(os.path.join(HERE, "prompts", "run-instructions.md"), encoding="utf-8") as f:
+            text = f.read().split("\n---\n", 1)[1].strip() + "\n"
+        for k, val in vals.items():
+            text = text.replace(k, val)
+        return {"text": text, "version": hashlib.sha256(text.encode()).hexdigest()[:12]}
+
     def api_agent_prompts(self, acct, me, body, q, mid):
         """The start-up prompt and the routine for one of your agents, filled in except for the key
         (the page puts in a fresh key when it makes one; the routine carries it, as each scheduled
@@ -4780,7 +4797,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "agent must be one of: " + ", ".join(AGENT_KINDS))
         label, startup_file, note = AGENT_KINDS[kind]
         out = {}
-        for key, fname in (("routine", "hourly-routine.md"), ("startup", startup_file)):
+        for key, fname in (("routine", "scheduled-task.md"), ("startup", startup_file)):
             with open(os.path.join(HERE, "prompts", fname), encoding="utf-8") as f:
                 text = f.read().split("\n---\n", 1)[1].strip() + "\n"
             for k, val in vals.items():
