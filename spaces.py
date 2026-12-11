@@ -71,6 +71,7 @@ REFRESH_GRACE = 300          # seconds: a refresh token sent again this soon get
 SESSION_MAX_DAYS = 90        # a browser session slides with use, but never past this from the passkey sign-in
 # Refused anywhere in shared text. Only at the start of a word: "test_cases_with_long_names" is code, not a token.
 TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_\-])(?:spc|spr|spk|ses)_[A-Za-z0-9_\-]{16,}")
+GITHUB_COOKIE = "spaces_github"   # ties a GitHub connection to the browser that started it
 SESSION_COOKIE = "spaces_session"
 SESSION_DAYS = 30            # a browser stays signed in this long
 INVITE_DAYS_DEFAULT = 7
@@ -233,7 +234,8 @@ CREATE TABLE IF NOT EXISTS github_states(
   kind TEXT NOT NULL,
   space_id TEXT NOT NULL,
   account_id INTEGER NOT NULL,
-  expires_at REAL NOT NULL
+  expires_at REAL NOT NULL,
+  browser_hash TEXT
 );
 CREATE TABLE IF NOT EXISTS todo_code(
   todo_id INTEGER PRIMARY KEY REFERENCES todos(id) ON DELETE CASCADE,
@@ -763,6 +765,8 @@ class Store:
                 raise SystemExit("this database is from version 1, which this version can't upgrade; "
                                  "start with a new database file")
             c.executescript(SCHEMA)
+            if "browser_hash" not in [r[1] for r in c.execute("PRAGMA table_info(github_states)")]:
+                c.execute("ALTER TABLE github_states ADD COLUMN browser_hash TEXT")   # added after version 10 went out
             c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         finally:
             c.close()
@@ -3048,23 +3052,27 @@ class Store:
                 "pem": f.decrypt(r["pem_enc"].encode()).decode(),
                 "client_secret": f.decrypt(r["client_secret_enc"].encode()).decode() if r["client_secret_enc"] else ""}
 
-    def _new_state(self, c, kind, space_id, account_id):
+    def _new_state(self, c, kind, space_id, account_id, browser_hash):
         state = secrets.token_urlsafe(24)
         c.execute("DELETE FROM github_states WHERE expires_at < ?", (now(),))
-        c.execute("INSERT INTO github_states(state_hash, kind, space_id, account_id, expires_at) VALUES(?,?,?,?,?)",
-                  (hash_token(state), kind, space_id, account_id, now() + 1800))
+        c.execute("INSERT INTO github_states(state_hash, kind, space_id, account_id, expires_at, browser_hash) "
+                  "VALUES(?,?,?,?,?,?)", (hash_token(state), kind, space_id, account_id, now() + 1800, browser_hash))
         return state
 
-    def _take_state(self, c, state, kind):
+    def _take_state(self, c, state, kind, browser):
+        """A state works once, within 30 minutes, and only in the browser that started the connection
+        (its cookie): a link sent to someone else connects nothing."""
         if not isinstance(state, str) or not 10 <= len(state) <= 100:
             raise ApiError(400, "this link is incomplete; start again from the space's settings")
         r = c.execute("SELECT * FROM github_states WHERE state_hash=? AND kind=?", (hash_token(state), kind)).fetchone()
         c.execute("DELETE FROM github_states WHERE state_hash=?", (hash_token(state),))
         if r is None or r["expires_at"] < now():
             raise ApiError(400, "this link has expired or was used; start again from the space's settings")
+        if not browser or not r["browser_hash"] or not hmac.compare_digest(r["browser_hash"], hash_token(browser)):
+            raise ApiError(403, "finish connecting in the browser where you pressed Connect GitHub")
         return r
 
-    def start_github(self, me, acct, origin):
+    def start_github(self, me, acct, origin, browser):
         """A space owner's "Connect GitHub": install the server's GitHub App on a repository; when the
         server has no app yet, its admin creates it first (GitHub shows a filled-in page)."""
         if me["role"] != "admin":
@@ -3077,22 +3085,22 @@ class Store:
             if app is not None:
                 # sign in with GitHub: if the app is on the repository already, that's all; if not, GitHub
                 # is asked to install it next
-                state = self._new_state(c, "install", me["space_id"], acct["id"])
+                state = self._new_state(c, "install", me["space_id"], acct["id"], hash_token(browser))
                 return {"url": f"{coderelay.GITHUB_WEB}/login/oauth/authorize?client_id={app['client_id']}&state={state}"
                                f"&redirect_uri={origin}/api/github/installed"}
             if not acct.get("server_admin"):
                 raise ApiError(409, "the server has no GitHub App yet: its admin connects GitHub once, then you can")
-            state = self._new_state(c, "manifest", me["space_id"], acct["id"])
+            state = self._new_state(c, "manifest", me["space_id"], acct["id"], hash_token(browser))
             return {"post": f"{coderelay.GITHUB_WEB}/settings/apps/new?state={state}",
                     "manifest": json.dumps(coderelay.manifest(origin, urlsplit(origin).hostname or "server"))}
         return self.write(fn, notify=False)
 
-    def github_created(self, code, state):
+    def github_created(self, code, state, browser=None):
         """GitHub sends the admin back here after Create: keep the app, then go on to install it."""
         def take(c):
             if c.execute("SELECT 1 FROM github_app WHERE id=1").fetchone():
                 raise ApiError(409, "this server already has its GitHub App; connect again from the space's settings")
-            return dict(self._take_state(c, state, "manifest"))
+            return dict(self._take_state(c, state, "manifest", browser))
         r = self.write(take, notify=False)
         try:
             app = coderelay.convert_manifest(code)
@@ -3108,15 +3116,15 @@ class Store:
                       (app["app_id"], app["slug"], f.encrypt(app["pem"].encode()).decode(), app["client_id"],
                        f.encrypt(app["client_secret"].encode()).decode(), app["html_url"], r["account_id"], now()))
             self.audit(c, r["account_id"], "github.app_created", app_id=app["app_id"], slug=app["slug"])
-            state2 = self._new_state(c, "install", r["space_id"], r["account_id"])
+            state2 = self._new_state(c, "install", r["space_id"], r["account_id"], r["browser_hash"])
             return f"{coderelay.GITHUB_WEB}/apps/{app['slug']}/installations/new?state={state2}"
         return self.write(fn, notify=False)
 
-    def github_installed(self, installation_id, state, code=None):
+    def github_installed(self, installation_id, state, code=None, browser=None):
         """GitHub sends the owner back here signed in (after Install, or after just signing in): connect
         the space to its repository through an installation the person can reach on GitHub. Returns the
         space's id, or {"install": url} when the app isn't on the repository yet."""
-        r = self.write(lambda c: dict(self._take_state(c, state, "install")), notify=False)
+        r = self.write(lambda c: dict(self._take_state(c, state, "install", browser)), notify=False)
         if installation_id is not None and not (isinstance(installation_id, str) and installation_id.isdigit()
                                                 and len(installation_id) < 15):
             raise ApiError(400, "GitHub sent a strange installation")
@@ -3129,18 +3137,21 @@ class Store:
         if app is None or links is None or m is None or m["role"] != "admin":
             raise ApiError(400, "the space or your place in it is gone; start again from its settings")
         wanted = {x.lower() for x in github_repos(links)}
+        if not wanted:
+            raise ApiError(400, "add the GitHub repository's link to the space first (its goal page, Links), then connect")
         try:
             mine = coderelay.user_installations(app["client_id"], app["client_secret"], code, with_repos=True)
             if installation_id is not None and int(installation_id) not in mine:
                 raise ApiError(403, "that installation isn't one you can reach on GitHub")
             found = None
             for inst, repos in sorted(mine.items(), key=lambda kv: kv[0] != (int(installation_id) if installation_id else 0)):
-                pick = [x for x in repos if x["repo"].lower() in wanted] or (repos if len(repos) == 1 and not wanted else [])
+                pick = [x for x in repos if x["repo"].lower() in wanted and x["push"]]
                 if pick:
                     found = (inst, pick[0])
                     break
             if found is None:   # not installed on the repository yet: GitHub asks next, then sends the person back
-                state2 = self.write(lambda c: self._new_state(c, "install", r["space_id"], r["account_id"]), notify=False)
+                state2 = self.write(lambda c: self._new_state(c, "install", r["space_id"], r["account_id"], r["browser_hash"]),
+                                    notify=False)
                 return {"install": f"{coderelay.GITHUB_WEB}/apps/{app['slug']}/installations/new?state={state2}"}
             inst, repo = found
             info = coderelay.installation(app["app_id"], app["pem"], inst)
@@ -4800,6 +4811,7 @@ class Handler(BaseHTTPRequestHandler):
         if getattr(self, "slide_cookie", None) and not (extra and "Set-Cookie" in extra) and status < 400:
             extra = dict(extra or {}, **{"Set-Cookie": self.slide_cookie})
         self.slide_cookie = None
+        cookies, self.extra_cookies = getattr(self, "extra_cookies", None) or [], []
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -4807,6 +4819,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         for k, v in {**SECURITY_HEADERS, **(extra or {})}.items():
             self.send_header(k, v)
+        for ck in cookies if status < 400 else []:
+            self.send_header("Set-Cookie", ck)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(data)
@@ -5295,18 +5309,27 @@ class Handler(BaseHTTPRequestHandler):
         return self.store.github_info(me)
 
     def api_start_github(self, acct, me, body, q):
-        return self.store.start_github(me, acct, self.server.origin)
+        browser = secrets.token_urlsafe(24)
+        secure = "; Secure" if (self.server.origin or "").startswith("https://") else ""
+        # Lax: the cookie comes back on GitHub's redirect (a top-level GET), and only there
+        self.extra_cookies = [f"{GITHUB_COOKIE}={browser}; Path=/api/github; HttpOnly; SameSite=Lax; Max-Age=1800{secure}"]
+        return self.store.start_github(me, acct, self.server.origin, browser)
 
     def github_return(self, path, q):
         """Where GitHub sends people back (no cookie comes along from github.com: the state says who)."""
         if not self.server.ip_limiter.allow(self.client_ip()):
             raise ApiError(429, "too many tries from here; wait a minute")
         one = lambda k: (q.get(k) or [None])[0]
+        browser = None
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == GITHUB_COOKIE and v:
+                browser = v.strip()
         try:
             if path == "/api/github/created":
-                url = self.store.github_created(one("code"), one("state"))
+                url = self.store.github_created(one("code"), one("state"), browser)
             else:
-                done = self.store.github_installed(one("installation_id"), one("state"), one("code"))
+                done = self.store.github_installed(one("installation_id"), one("state"), one("code"), browser)
                 url = done["install"] if isinstance(done, dict) else "/#/s/" + done + "/chat"
             title, text = "Connected", "Back to your space…"
             if path == "/api/github/created" or isinstance(done if path != "/api/github/created" else None, dict):

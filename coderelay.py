@@ -348,10 +348,21 @@ def user_installations(client_id, client_secret, code, with_repos=False):
         return ids
     out = {}
     for inst in ids:
-        st, d = api("GET", f"/user/installations/{inst}/repositories?per_page=100", tok)
-        if st == 200 and isinstance(d, dict):
-            out[inst] = [{"repo": r["full_name"], "default_branch": r.get("default_branch") or "main",
-                          "private": bool(r.get("private"))} for r in d.get("repositories", [])]
+        repos, page = [], 1
+        while page <= 10:
+            st, d = api("GET", f"/user/installations/{inst}/repositories?per_page=100&page={page}", tok)
+            if st != 200 or not isinstance(d, dict):
+                raise RelayError(502, f"GitHub didn't list the repositories of installation {inst} ({st})")
+            got = d.get("repositories", [])
+            # push: what this person may do there, so read access alone never connects a repository
+            repos += [{"repo": r["full_name"], "default_branch": r.get("default_branch") or "main",
+                       "private": bool(r.get("private")),
+                       "push": bool((r.get("permissions") or {}).get("push") or (r.get("permissions") or {}).get("admin"))}
+                      for r in got]
+            if len(got) < 100:
+                break
+            page += 1
+        out[inst] = repos
     return out
 
 

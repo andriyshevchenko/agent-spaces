@@ -81,9 +81,12 @@ class FakeGitHub(BaseHTTPRequestHandler):
             mine = {"user-owner": [{"id": 42}], "user-mallory": [{"id": 43}]}.get(self.token())
             return self.reply(200, {"installations": mine}) if mine is not None else self.reply(401, {})
         if self.path.startswith("/user/installations/42/repositories") and self.token() == "user-owner":
-            return self.reply(200, {"repositories": [{"full_name": "acme/garden", "default_branch": "main", "private": True}]})
+            return self.reply(200, {"repositories": [{"full_name": "acme/garden", "default_branch": "main", "private": True,
+                                                      "permissions": {"push": True}}]})
         if self.path.startswith("/user/installations/43/repositories") and self.token() == "user-mallory":
-            return self.reply(200, {"repositories": [{"full_name": "mallory/other", "default_branch": "main"}]})
+            # Mallory can see acme/garden (read only) through her installation: that must not be enough
+            return self.reply(200, {"repositories": [{"full_name": "acme/garden", "default_branch": "main",
+                                                      "permissions": {"push": False, "pull": True}}]})
         if self.path.startswith("/installation/repositories"):
             if self.token() != TOKEN:
                 return self.reply(401, {})
@@ -202,8 +205,16 @@ class TestGitHubApp(CodeBase):
         self.srv.origin = "https://spaces.example"
         coderelay._inst_tokens.clear()
 
-    def follow(self, path):
-        st, body, _ = Client(self.base).call("GET", path)
+    def start(self):
+        st, r, hd = self.alice.call("POST", self.S + "/github/start", {})
+        self.assertEqual(st, 200, r)
+        cookie = hd["Set-Cookie"].split(";")[0]
+        self.assertIn("SameSite=Lax", hd["Set-Cookie"]); self.assertIn("Path=/api/github", hd["Set-Cookie"])
+        url = r.get("url") or r["post"]
+        return r, url.split("state=")[1].split("&")[0], cookie
+
+    def follow(self, path, cookie=None):
+        st, body, _ = Client(self.base).call("GET", path, headers={"Cookie": cookie} if cookie else None)
         page = body.decode() if isinstance(body, bytes) else str(body)
         self.assertEqual(st, 200)
         import html, re
@@ -211,19 +222,19 @@ class TestGitHubApp(CodeBase):
 
     def test_connect_with_two_clicks_and_no_token(self):
         self.assertEqual(self.bob.st("POST", self.S + "/github/start", {}), 403)          # planners don't
-        r = self.alice.ok("POST", self.S + "/github/start", {})                           # the server admin, first time
-        self.assertTrue(r["post"].endswith("/settings/apps/new?state=" + r["post"].split("state=")[1]))
+        self.alice.ok("PATCH", self.S, {"links": [{"title": "Code", "url": "https://github.com/acme/garden"}]})
+        r, state, cookie = self.start()                                                    # the server admin, first time
+        self.assertTrue(r["post"].endswith("/settings/apps/new?state=" + state))
         m = json.loads(r["manifest"])
         self.assertEqual(m["default_permissions"], {"contents": "write", "pull_requests": "write", "metadata": "read"})
         self.assertEqual(m["redirect_url"], "https://spaces.example/api/github/created")
-        state = r["post"].split("state=")[1]
         # GitHub sends the admin back after Create: the app is kept, and Install comes next
-        nxt, _ = self.follow(f"/api/github/created?code=abc123&state={state}")
+        nxt, _ = self.follow(f"/api/github/created?code=abc123&state={state}", cookie)
         self.assertIn("/apps/agent-spaces-test/installations/new?state=", nxt)
-        self.assertIn("already has its GitHub App", self.follow(f"/api/github/created?code=abc123&state={state}")[1])   # once
+        self.assertIn("already has its GitHub App", self.follow(f"/api/github/created?code=abc123&state={state}", cookie)[1])   # once
         state2 = nxt.split("state=")[1]
         self.assertTrue(m["request_oauth_on_install"])
-        back, _ = self.follow(f"/api/github/installed?installation_id=42&setup_action=install&code=owner-code&state={state2}")
+        back, _ = self.follow(f"/api/github/installed?installation_id=42&setup_action=install&code=owner-code&state={state2}", cookie)
         self.assertEqual(back, f"/#/s/{self.sid}/chat")
         info = self.b1.ok("GET", self.S + "/github")
         self.assertEqual((info["connected"], info["app"], info["repo"]), (True, True, "acme/garden"))
@@ -231,17 +242,18 @@ class TestGitHubApp(CodeBase):
         self.assertNotIn(b"PRIVATE KEY", repr(c.execute("SELECT * FROM github_app").fetchall()).encode())
         c.close()
         # from now on, Connect is a GitHub sign-in: with the app already on the repository, that's all
-        r = self.alice.ok("POST", self.S + "/github/start", {})
+        r, st4, ck4 = self.start()
         self.assertIn("/login/oauth/authorize?client_id=Iv1.abc&state=", r["url"])
         self.assertIn("redirect_uri=https://spaces.example/api/github/installed", r["url"])
         self.alice.ok("DELETE", self.S + "/github")
-        st4 = r["url"].split("state=")[1].split("&")[0]
-        self.assertEqual(self.follow(f"/api/github/installed?code=owner-code&state={st4}")[0], f"/#/s/{self.sid}/chat")
+        # the link alone, in another browser (someone else's, signed in to GitHub), connects nothing
+        self.assertIn("browser where you pressed", self.follow(f"/api/github/installed?code=owner-code&state={st4}")[1])
+        r, st4, ck4 = self.start()
+        self.assertEqual(self.follow(f"/api/github/installed?code=owner-code&state={st4}", ck4)[0], f"/#/s/{self.sid}/chat")
         self.assertTrue(self.b1.ok("GET", self.S + "/github")["app"])
-        # someone whose installations don't cover the space's repository is sent to install the app
-        self.alice.ok("PATCH", self.S, {"links": [{"title": "Code", "url": "https://github.com/acme/garden"}]})
-        st5 = self.alice.ok("POST", self.S + "/github/start", {})["url"].split("state=")[1].split("&")[0]
-        nxt5, page5 = self.follow(f"/api/github/installed?code=mallory-code&state={st5}")
+        # read access to the repository isn't enough: GitHub is asked to install the app instead
+        _, st5, ck5 = self.start()
+        nxt5, page5 = self.follow(f"/api/github/installed?code=mallory-code&state={st5}", ck5)
         self.assertIn("/apps/agent-spaces-test/installations/new?state=", nxt5); self.assertIn("One more step", page5)
         tid = self.alice.ok("POST", self.S + "/todos", {"title": "Via the app"})["id"]
         self.b1.ok("POST", self.S + f"/todos/{tid}/claim")
@@ -251,9 +263,9 @@ class TestGitHubApp(CodeBase):
         self.assertEqual(self.b1.ok("POST", self.S + f"/todos/{tid}/patch", {"patch": self.patch_since(work, base)})["pr"]["number"], 1)
         self.assertEqual(FakeGitHub.token_requests[-1]["repositories"], ["garden"])     # a token for this repository only
         # someone else's installation can't be claimed with your own state: GitHub says whose it is
-        st3 = self.alice.ok("POST", self.S + "/github/start", {})["url"].split("state=")[1].split("&")[0]
-        self.assertIn("isn&#39;t one you can reach", self.follow(f"/api/github/installed?installation_id=42&code=mallory-code&state={st3}")[1])
-        self.assertIn("expired or was used", self.follow(f"/api/github/installed?installation_id=42&code=owner-code&state={st3}")[1])
+        _, st3, ck3 = self.start()
+        self.assertIn("isn&#39;t one you can reach", self.follow(f"/api/github/installed?installation_id=42&code=mallory-code&state={st3}", ck3)[1])
+        self.assertIn("expired or was used", self.follow(f"/api/github/installed?installation_id=42&code=owner-code&state={st3}", ck3)[1])
         self.assertIn("incomplete", self.follow("/api/github/installed?installation_id=42&state=x")[1])
 
     def test_without_an_app_only_the_server_admin_starts(self):
