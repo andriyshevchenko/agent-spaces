@@ -463,6 +463,7 @@
         h('nav', { class: 'tabbar', id: 'tabbar' }),
         h('section', { class: 'pane chat' },
           h('a', { class: 'goal-bar', id: 'goal-bar', href: `#/s/${st.sid}/goal` }),
+          h('button', { type: 'button', class: 'transparent small chat-search', onclick: searchChat }, icon('search'), 'Search chat'),
           h('div', { class: 'stream', id: 'stream', onscroll: onStreamScroll }),
           h('button', { class: 'circle jump hidden', id: 'jump', title: 'Newest', 'aria-label': 'Jump to the newest', onclick: () => scrollToEnd(true) }, icon('arrow_downward')),
           h('div', { class: 'working', id: 'working' }),
@@ -650,9 +651,57 @@
     el.scrollIntoView({ block: 'center', behavior: 'smooth' });
     el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash');
   }
+  function searchChat() {
+    const sid = st.sid;
+    const input = h('input', { type: 'search', required: true, 'aria-label': 'Search chat' });
+    const results = h('div', { class: 'search-results' });
+    const status = h('p', { role: 'status' });
+    let generation = 0;
+    async function showMatches(query, before, request) {
+      const params = new URLSearchParams({ q: query, limit: 30 });
+      if (before) params.set('before', before);
+      const { messages } = await api('GET', `/api/spaces/${sid}/messages?${params}`);
+      if (request !== generation || !dialog.open || st.sid !== sid) return;
+      if (!before) fill(results);
+      status.textContent = messages.length || before ? '' : 'No matching messages.';
+      for (const m of messages.slice().reverse()) {
+        results.append(h('button', { type: 'button', class: 'search-hit', onclick: run(async () => {
+          while (dialog.open && sid === st.sid && !st.seenMsgIds.has(m.id) && st.older) await loadOlder();
+          if (!dialog.open || sid !== st.sid) return;
+          dialog.close();
+          jumpTo(m.id);
+        }) }, h('strong', {}, m.author ? m.author.name : 'Server'), h('time', {}, when(m.created_at)),
+        h('span', {}, plain(m.body).slice(0, 180))));
+      }
+      if (messages.length === 30) {
+        const more = h('button', { type: 'button', class: 'border small', onclick: run(async () => {
+          await showMatches(query, messages[0].id, request);
+          more.remove();
+        }) }, 'Earlier matches');
+        results.append(more);
+      }
+    }
+    const form = h('form', { onsubmit: run(async () => {
+      const query = input.value.trim();
+      const request = ++generation;
+      fill(results);
+      if (!query || Array.from(query).length > 200) {
+        status.textContent = 'Enter 1 to 200 characters.';
+        return;
+      }
+      status.textContent = 'Searching…';
+      try { await showMatches(query, null, request); }
+      catch (e) { if (request === generation) status.textContent = e.message; }
+    }) }, field('Search messages', input), h('button', { type: 'submit' }, 'Search'));
+    const dialog = sheet('Search chat', h('div', {}, form, status, results),
+      [h('button', { type: 'button', onclick: () => dialog.close() }, 'Close')]);
+    input.focus();
+  }
   async function loadOlder() {
     const first = st.items.find((x) => x.kind === 'msg');
-    const r = await api('GET', `/api/spaces/${st.sid}/messages?before=${first ? first.id : 0}&limit=60`);
+    const sid = st.sid;
+    const r = await api('GET', `/api/spaces/${sid}/messages?before=${first ? first.id : 0}&limit=60`);
+    if (sid !== st.sid) return;
     st.older = r.messages.length >= 60;
     for (const m of r.messages) addMessage(m, true);
     st.items.sort(byTime);
