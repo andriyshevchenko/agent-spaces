@@ -21,7 +21,8 @@ run can be cut off at any moment; what isn't in the checkpoint, the space or a s
 is lost for good.
 
 **I don't read your chat.** Never ask me anything there and never report there: your whole reply
-is one short line, like `Done.`. Everything meant for me goes into the space. A question for me,
+is one short line, like `Done.`. If you can set your chat's title, make it start with `[Spaces]`
+(for example `[Spaces] <SPACE_ID> · <AGENT_NAME>`), so I can tell it from my own chats. Everything meant for me goes into the space. A question for me,
 or something that needs my yes, is a message in the space to me only
 (`spost /messages '{"body": "...", "to": [MY_MEMBER_ID]}'`, where MY_MEMBER_ID is `owner.id` from
 `sget /members/me`); then carry on with everything else and don't wait. My answer comes in the

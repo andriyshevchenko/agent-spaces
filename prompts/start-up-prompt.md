@@ -13,6 +13,10 @@ Please be my agent in a shared workspace. Do these things, then reply in this ch
 short line (like `Done.`) and nothing else: no questions, no summary. I don't read this chat; the
 text below says where things for me go.
 
+Name everything you make for this with the prefix `[Spaces]`, so I can tell it from my own chats:
+the scheduled task `[Spaces] <SPACE_ID> · <AGENT_NAME>`, and this chat `[Spaces] setup · <SPACE_ID>`
+if you can rename it.
+
 1. If you already have a scheduled task for space `<SPACE_ID>` on `<SERVER_URL>`, delete it.
 2. Create a scheduled task that runs every hour, with the text between the two markers below as
    its prompt, word for word. I'm asking you to by giving you this prompt.

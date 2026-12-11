@@ -148,6 +148,7 @@ class TestPromptsAndHelper(Base):
         for kind, says in (("chatgpt", "Create it here, from this chat"), ("other", "Set up a job")):
             p = self.bob.ok("GET", u + "?agent=" + kind)
             self.assertIn(says, p["startup"]); self.assertIn("one short line", p["startup"])
+            self.assertIn(f"`[Spaces] {self.sid} · Bob's Claude`", p["startup"])
             self.assertEqual(p["routine"].replace(spaces.NEXT_RUN, "").replace(f"agent={kind}&", "agent=claude&"), default["routine"])   # the same run, whoever runs it
             inner = p["startup"].split("----- scheduled task prompt starts -----\n")[1].split("\n----- scheduled task prompt ends -----")[0]
             self.assertEqual(inner, p["routine"].strip())
