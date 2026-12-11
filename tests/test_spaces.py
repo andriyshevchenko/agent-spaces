@@ -92,6 +92,7 @@ class TestBasics(Base):
         st, _, h = anon.call("GET", "/")
         self.assertEqual(st, 200); self.assertIn("frame-ancestors 'none'", h["Content-Security-Policy"])
         self.assertEqual(anon.call("GET", "/static/app.js")[0], 200)
+        self.assertEqual(anon.call("GET", "/static/favicon.svg")[0], 200)
         self.assertEqual(anon.call("GET", "/static/../spaces.py")[0], 404)
         self.assertEqual(anon.call("GET", "/healthz")[0], 200)
         self.assertEqual(self.alice.st("PUT", "/api/me"), 405)
@@ -527,6 +528,8 @@ class TestWebPage(Base):
         for i in ids:
             self.assertIn(f'id="{i}"', html, f"app.js uses #{i} but index.html has no such element")
         self.assertNotIn("innerHTML", js)
+        # replaceChildren(null) puts the text "null" on the page; everything goes through fill()
+        self.assertEqual(js.count(".replaceChildren("), 1, "use fill(el, ...) instead of el.replaceChildren(...)")
         self.assertNotRegex(html, r"<script>|style=|onclick=")
 
 

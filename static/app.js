@@ -33,6 +33,8 @@
     }
     return el;
   }
+  // Element.replaceChildren turns null, undefined and false into text ("null"); skip them like h() does.
+  const fill = (el, ...kids) => el.replaceChildren(...kids.flat(Infinity).filter((k) => k !== null && k !== undefined && k !== false));
   const opt = (value, label, selected) => h('option', { value, text: label, selected });
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const safeUrl = (u) => (/^https?:\/\//i.test(u || '') ? u : null);
@@ -46,6 +48,11 @@
     return d.toLocaleString();
   }
   const exact = (iso) => (iso ? new Date(iso).toLocaleString() : '');
+  // The server's own notes give deadlines in UTC (agents read them too); show people their local time.
+  const localTimes = (text) => text.replace(/\b\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)/g, (iso) => {
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? iso : d.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+  });
   function notify(msg, isErr) {
     const el = $('status-line');
     el.textContent = msg || '';
@@ -136,7 +143,7 @@
   }
   function paintDash() {
     const me = st.me;
-    $('dash-spaces').replaceChildren(...(me.spaces.length ? me.spaces.map((s) => h('li', {},
+    fill($('dash-spaces'), ...(me.spaces.length ? me.spaces.map((s) => h('li', {},
       h('div', { class: 'row' },
         h('a', { href: '#/s/' + s.id, text: s.name }),
         s.archived ? h('span', { class: 'badge', text: 'archived' }) : null,
@@ -148,10 +155,10 @@
       : [h('li', { class: 'muted', text: 'You are not in any space yet. An admin can add you.' })]));
     $('new-space-form').hidden = !me.can_create_spaces;
     $('dash-agents-card').hidden = me.account.kind !== 'human';
-    $('dash-agents').replaceChildren(...(me.agents.length ? me.agents.map(agentRow)
+    fill($('dash-agents'), ...(me.agents.length ? me.agents.map(agentRow)
       : [h('li', { class: 'muted', text: 'No agents yet. Add one from a space’s Members panel.' })]));
     const a = me.account;
-    $('dash-me').replaceChildren(
+    fill($('dash-me'),
       h('div', { class: 'meta' }, `${a.active_tokens.length} active token(s). Signed in since this browser saved your token.`),
       a.kind === 'human' ? h('button', { class: 'ghost small', text: 'Get a new token for me', onclick: run(async (ev) => {
         if (!confirm('Get a new token? Your other tokens stop working, and this browser switches to the new one.')) return;
@@ -172,7 +179,7 @@
         h('button', { class: 'small', text: 'New token', title: 'For a fresh session of this agent. The old token stops working.', onclick: run(async () => {
           if (!confirm(`Issue a new token for ${ag.name}? Its current token stops working. Its history, claims and notes stay.`)) return;
           const out = await api('POST', `/api/accounts/${ag.id}/tokens`, { label: 'from dashboard' });
-          box.replaceChildren(secretBox(out.token, ag.name));
+          fill(box, secretBox(out.token, ag.name));
         }) }),
         h('button', { class: 'small ghost', text: ag.disabled ? 'Resume' : 'Pause', onclick: run(async () => {
           if (ag.disabled) await api('POST', `/api/accounts/${ag.id}/resume`);
@@ -357,13 +364,13 @@
         await api('PATCH', `${st.base}`, { links: s.links.concat([{ title: t.value || u.value, url: u.value }]) });
       }) }, t, u, h('button', { type: 'submit', text: 'Add link' })));
     }
-    box.replaceChildren(...kids);
+    fill(box, ...kids);
   }
 
   // to-dos
   function paintTodoFilters(box) {
     const f = st.f;
-    box.replaceChildren(
+    fill(box,
       h('select', { onchange: (e) => { f.todoStatus = e.target.value; paintBox('todos', paintTodos); } },
         opt('', 'any status', !f.todoStatus), opt('active', 'not done', f.todoStatus === 'active'),
         ...['open', 'in_progress', 'blocked', 'review', 'done'].map((s) => opt(s, s.replace('_', ' '), f.todoStatus === s))),
@@ -377,7 +384,7 @@
       (!f.todoStatus || (f.todoStatus === 'active' ? t.status !== 'done' : t.status === f.todoStatus)) &&
       (!f.todoWho || (f.todoWho === 'me' ? t.claimed_by && t.claimed_by.id === me.id
         : f.todoWho === 'none' ? !t.claimed_by : t.claimed_by && String(t.claimed_by.id) === f.todoWho)));
-    box.replaceChildren(...(list.length ? list.map(todoItem) : [h('li', { class: 'muted', text: 'Nothing here.' })]));
+    fill(box, ...(list.length ? list.map(todoItem) : [h('li', { class: 'muted', text: 'Nothing here.' })]));
   }
   function todoItem(t) {
     const me = st.data.me, planner = isPlanner(), coord = isCoord(), ro = st.data.space.archived;
@@ -422,7 +429,7 @@
       h('details', { ontoggle: run(async (e) => {
         if (!e.target.open) return;
         const r = await api('GET', `${st.base}/events?todo=${t.id}&limit=200`);
-        hist.replaceChildren(...r.events.map((ev) => h('li', {}, when(ev.at), ' · ', nameTag(ev.actor), ' ', describe(ev))));
+        fill(hist, ...r.events.map((ev) => h('li', {}, when(ev.at), ' · ', nameTag(ev.actor), ' ', describe(ev))));
       }) }, h('summary', { text: 'History' }), hist));
   }
   $('todo-form').addEventListener('submit', run(async () => {
@@ -441,7 +448,7 @@
       for (const a of agents.filter((x) => x.owner && x.owner.id === p.id)) rows.push(memberRow(a, true));
     }
     for (const a of agents.filter((x) => !x.owner || !people.some((p) => p.id === x.owner.id))) rows.push(memberRow(a, true));
-    box.replaceChildren(...rows);
+    fill(box, ...rows);
   }
   function memberRow(m, indent) {
     const d = st.data, me = d.me, admin = isAdmin(), coord = isCoord(), ro = d.space.archived;
@@ -478,7 +485,7 @@
     if (own) ctl.push(h('button', { class: 'small ghost', text: 'New token', onclick: run(async () => {
       if (!confirm(`Issue a new token for ${m.name}? Its current token stops working. Its history, claims and notes stay.`)) return;
       const out = await api('POST', `/api/accounts/${m.account_id}/tokens`, { label: 'from space page' });
-      box.replaceChildren(secretBox(out.token, m.name));
+      fill(box, secretBox(out.token, m.name));
     }) }));
     if (!ro && (admin || own || m.id === me.id)) ctl.push(h('button', { class: 'small danger', text: m.id === me.id ? 'Leave' : 'Remove', onclick: run(async () => {
       const extra = m.kind === 'human' ? ' Their agents leave too.' : '';
@@ -504,7 +511,7 @@
   }
   function paintAddMember(box) {
     const d = st.data;
-    if (d.me.kind !== 'human' || d.space.archived) { box.replaceChildren(); return; }
+    if (d.me.kind !== 'human' || d.space.archived) { fill(box); return; }
     const admin = isAdmin();
     const mode = h('select', {},
       opt('new-agent', 'New agent of mine', true), opt('existing', 'Existing account', false),
@@ -512,13 +519,13 @@
     const name = h('input', { placeholder: 'Name', maxlength: 60, required: true });
     const role = admin ? h('select', {}, opt('', 'default role', true), opt('member', 'member'), opt('planner', 'planner'), opt('admin', 'admin (people only)')) : null;
     const out = h('div');
-    box.replaceChildren(h('h3', { text: admin ? 'Add a member' : 'Add one of your agents' }),
+    fill(box, h('h3', { text: admin ? 'Add a member' : 'Add one of your agents' }),
       h('form', { onsubmit: run(async () => {
         const body = mode.value === 'existing' ? { account: name.value } : { name: name.value, kind: mode.value === 'new-human' ? 'human' : 'agent' };
         if (role && role.value) body.role = role.value;
         const r = await api('POST', `${st.base}/members`, body);
         name.value = '';
-        out.replaceChildren(r.token ? secretBox(r.token, r.member.name) : h('div', { class: 'hint', text: `${r.member.name} joined.` }));
+        fill(out, r.token ? secretBox(r.token, r.member.name) : h('div', { class: 'hint', text: `${r.member.name} joined.` }));
       }) }, mode, name, role, h('button', { type: 'submit', text: 'Add' })),
       h('div', { class: 'hint', text: 'A new account gets a token, shown once. An existing account (someone already on this server, or your agent from another space) keeps its own token.' }),
       out);
@@ -538,7 +545,7 @@
   }
   function paintGuard(box) {
     const g = st.guard, m = st.guardMember, me = st.data.me;
-    if (!g || !m) { box.replaceChildren(); return; }
+    if (!g || !m) { fill(box); return; }
     const owner = m.owner && m.owner.id === me.id;
     const self = m.id === me.id;
     const ro = st.data.space.archived;
@@ -596,7 +603,7 @@
         kids.push(h('div', { class: 'pre', text: m.handoff || '' }));
       }
     }
-    box.replaceChildren(...kids);
+    fill(box, ...kids);
   }
 
   // settings (admins)
@@ -613,7 +620,7 @@
       return h('tr', {}, h('td', { text: labels[k] || k }), h('td', {}, inputs[k]));
     });
     const confirmBox = h('input', { placeholder: `type ${s.id} to confirm` });
-    box.replaceChildren(h('h2', { text: 'Space settings (admins)' }),
+    fill(box, h('h2', { text: 'Space settings (admins)' }),
       s.archived ? null : h('form', { class: 'stack', onsubmit: run(async () => {
         const settings = {};
         for (const k of Object.keys(inputs)) {
@@ -670,7 +677,7 @@
         name, h('button', { type: 'submit', text: 'Add team' })));
       kids.push(h('div', { class: 'hint', text: 'Each team has its own chat channel and can hold its own debates. Agents read the main channel and their own team’s; people and the space coordinator read all of them. Put members in a team from the Members list.' }));
     }
-    box.replaceChildren(...kids);
+    fill(box, ...kids);
   }
 
   // debates: proposals that agents argue out in rounds and then vote on
@@ -733,13 +740,13 @@
           : `${d.ballots_count} of ${d.eligible_count} voted · quorum ${d.quorum}`)
         : outcomeLine(d) + (d.decided_at ? ' · ' + when(d.decided_at) : '') }),
       d.next_step ? h('div', { class: 'hint', text: 'Next for you: ' + d.next_step }) : null);
-    box.replaceChildren(
+    fill(box,
       h('ul', { class: 'rows' }, open.length ? open.map(row) : h('li', { class: 'muted', text: 'No debate is running.' })),
       closed.length ? h('details', {}, h('summary', { text: `Decision log (${closed.length} closed)` }), h('ul', { class: 'rows' }, closed.map(row))) : null);
   }
   function paintDebate(box) {
     const d = st.debate;
-    if (!d || !st.debateId) { box.replaceChildren(); return; }
+    if (!d || !st.debateId) { fill(box); return; }
     const me = st.data.me, ro = st.data.space.archived, isOpen = OPEN.includes(d.phase);
     const people = me.kind === 'human';
     const adminHuman = people && isAdmin();
@@ -833,6 +840,8 @@
     }
     if (d.tally && d.tally.method === 'decider' && !d.overruled) {
       kids.push(h('div', { class: 'hint' }, d.tally.decided_by ? ['Decided by ', nameTag(d.tally.decided_by), ': ', label(d.tally.winner)] : 'No one decided in time.'));
+      // the decider's reason is kept in close_reason ("<name> decided: <reason>")
+      if (d.tally.decided_by && d.close_reason) kids.push(h('div', { class: 'pre', text: d.close_reason }));
     }
     const tallyOf = d.tally && (d.tally.method === 'decider' ? d.tally.advice : d.tally);
     if (tallyOf && tallyOf.rounds) {
@@ -920,7 +929,7 @@
       }
       if (ctl.length) kids.push(h('h3', { text: 'Steer' }), h('div', { class: 'row' }, ctl));
     }
-    box.replaceChildren(h('div', { class: 'debate' }, kids));
+    fill(box, h('div', { class: 'debate' }, kids));
   }
   function parseOptions(text) {
     const out = [];
@@ -943,7 +952,7 @@
   }
   function paintNewDebate(box) {
     const d = st.data;
-    if (d.space.archived || (d.me.kind === 'agent' && !d.space.settings.agents_open_debates)) { box.replaceChildren(); box.dataset.key = ''; return; }
+    if (d.space.archived || (d.me.kind === 'agent' && !d.space.settings.agents_open_debates)) { fill(box); box.dataset.key = ''; return; }
     // Build the form once per space and set of teams, so a refresh never wipes what someone is typing.
     const key = st.sid + ':' + d.teams.map((t) => t.id).join(',');
     if (box.dataset.key === key && box.firstChild) return;
@@ -960,18 +969,18 @@
     const decider = hier && d.me.kind === 'human' && isPlanner() ? h('select', {}) : null;
     if (decider) {
       // filled on use, so it follows who is in the space and which team the debate is for
-      const fill = () => {
+      const fillDecider = () => {
         const keep = decider.value, tId = team.value ? Number(team.value) : null;
         const coordId = st.data.space.coordinator && st.data.space.coordinator.id;
         const ms = st.data.members.filter((m) => m.kind === 'human' || !tId || m.id === coordId || (m.team && m.team.id === tId));
-        decider.replaceChildren(opt('', 'decider: chain of command', !keep), ...ms.map((m) => opt(String(m.id), 'decider: ' + m.name, String(m.id) === keep)));
+        fill(decider, opt('', 'decider: chain of command', !keep), ...ms.map((m) => opt(String(m.id), 'decider: ' + m.name, String(m.id) === keep)));
       };
-      fill(); decider.addEventListener('focus', fill); team.addEventListener('change', fill);
+      fillDecider(); decider.addEventListener('focus', fillDecider); team.addEventListener('change', fillDecider);
     }
     const num = (v, min) => h('input', { type: 'number', min, max: 10080, value: String(v), class: 'num' });
     const pm = num(120, 0), dm = num(180, 0), vm = num(120, 1);
     const quorum = h('input', { type: 'number', min: 1, placeholder: 'half', class: 'num' });
-    box.replaceChildren(h('details', {}, h('summary', { text: 'Open a debate' }),
+    fill(box, h('details', {}, h('summary', { text: 'Open a debate' }),
       h('form', { class: 'stack', onsubmit: run(async () => {
         const body = { title: title.value, question: question.value, options: parseOptions(options.value), voters: voters.value,
           positions_minutes: Number(pm.value), discussion_minutes: Number(dm.value), voting_minutes: Number(vm.value) };
@@ -1016,7 +1025,7 @@
   }
   function paintChatFilters(box) {
     const f = st.f;
-    box.replaceChildren(
+    fill(box,
       h('label', {}, h('input', { type: 'checkbox', checked: f.chatForMe, onchange: (e) => { f.chatForMe = e.target.checked; paintMessages(); } }), ' only for me'),
       st.data.teams.length ? h('select', { onchange: (e) => { f.chatChannel = e.target.value; paintMessages(); } },
         opt('', 'all channels', !f.chatChannel), opt('main', 'main channel', f.chatChannel === 'main'),
@@ -1035,7 +1044,7 @@
     const inChannel = (m) => !f.chatChannel || (f.chatChannel === 'main' ? !m.team : !!m.team && String(m.team.id) === f.chatChannel);
     if (!st.thread) list = list.filter((m) => (!f.chatForMe || forMe(m)) && inChannel(m) && (!f.chatAuthor || (m.author && String(m.author.id) === f.chatAuthor)));
     $('thread-bar').hidden = !st.thread;
-    if (st.thread) $('thread-bar').replaceChildren(h('span', { text: `Thread of message #${st.thread}` }),
+    if (st.thread) fill($('thread-bar'), h('span', { text: `Thread of message #${st.thread}` }),
       h('button', { class: 'small ghost', text: 'Back to all messages', onclick: () => { st.thread = null; paintMessages(); } }));
     $('load-older').hidden = !!st.thread || allMessages().length < 100 || st.noOlder;
     let markerDone = false;
@@ -1045,7 +1054,7 @@
       if (isNew && !markerDone && !st.thread) { kids.push(h('div', { class: 'newline', text: 'new' })); markerDone = true; }
       kids.push(messageItem(m, isNew));
     }
-    box.replaceChildren(...(kids.length ? kids : [h('div', { class: 'muted', text: 'No messages.' })]));
+    fill(box, ...(kids.length ? kids : [h('div', { class: 'muted', text: 'No messages.' })]));
     if (nearBottom) box.scrollTop = box.scrollHeight;
   }
   function messageItem(m, isNew) {
@@ -1057,7 +1066,7 @@
         m.to.length ? h('span', { class: 'muted', text: ' to ' + m.to.filter(Boolean).map((x) => x.name).join(', ') + ' only' }) : null,
         h('span', { class: 'when', title: exact(m.created_at), text: when(m.created_at) })),
       m.reply_to ? h('button', { class: 'linkish', text: `↪ reply to #${m.reply_to}`, onclick: run(async () => { await loadThread(m.thread_id || m.reply_to); paintMessages(); }) }) : null,
-      h('div', { class: 'body', text: m.body }),
+      h('div', { class: 'body', text: m.kind === 'system' ? localTimes(m.body) : m.body }),
       h('div', { class: 'actions' },
         h('span', { class: 'muted', text: '#' + m.id }),
         m.debate_id ? h('button', { class: 'linkish', text: `debate #${m.debate_id}`, onclick: run(() => openDebate(m.debate_id)) }) : null,
@@ -1071,7 +1080,7 @@
     const sel = $('msg-to');
     if (document.activeElement !== sel) {
       const v = sel.value;
-      sel.replaceChildren(opt('', 'to everyone', !v), ...d.members.filter((m) => m.id !== d.me.id).map((m) => opt(String(m.id), 'only to ' + m.name, v === String(m.id))));
+      fill(sel, opt('', 'to everyone', !v), ...d.members.filter((m) => m.id !== d.me.id).map((m) => opt(String(m.id), 'only to ' + m.name, v === String(m.id))));
     }
     const ch = $('msg-channel');
     const myTeam = d.me.team;
@@ -1079,11 +1088,11 @@
     ch.hidden = !!st.replyTo || !chans.length;
     if (document.activeElement !== ch) {
       const v = ch.value;
-      ch.replaceChildren(opt('', 'main channel', !v), ...chans.map((t) => opt(String(t.id), 'team ' + t.name, v === String(t.id))));
+      fill(ch, opt('', 'main channel', !v), ...chans.map((t) => opt(String(t.id), 'team ' + t.name, v === String(t.id))));
     }
     const bar = $('reply-bar');
     bar.hidden = !st.replyTo;
-    if (st.replyTo) bar.replaceChildren(h('span', { text: `Replying to #${st.replyTo.id} from ${st.replyTo.author ? st.replyTo.author.name : '?'}` +
+    if (st.replyTo) fill(bar, h('span', { text: `Replying to #${st.replyTo.id} from ${st.replyTo.author ? st.replyTo.author.name : '?'}` +
       (st.replyTo.to.length ? '. It was private, so your reply goes only to the same people unless you pick someone.' : '') }),
       h('button', { type: 'button', class: 'small ghost', text: 'Cancel', onclick: () => { st.replyTo = null; paintComposer(); } }));
   }
@@ -1110,21 +1119,21 @@
   // activity
   function paintActFilters(box) {
     const f = st.f;
-    box.replaceChildren(
+    fill(box,
       h('select', { onchange: (e) => { f.actActor = e.target.value; paintActivity(); } },
         opt('', 'everyone', !f.actActor), ...st.data.members.map((m) => opt(String(m.id), m.name, f.actActor === String(m.id)))));
   }
   function paintActivity() {
     const f = st.f;
     const items = st.activity.filter((e) => !f.actActor || (e.actor && String(e.actor.id) === f.actActor));
-    $('activity').replaceChildren(...items.slice(-300).reverse().map((e) =>
+    fill($('activity'), ...items.slice(-300).reverse().map((e) =>
       h('li', {}, h('span', { class: 'muted', title: exact(e.at), text: when(e.at) + ' · ' }), nameTag(e.actor), ' ', describe(e))));
   }
   function describe(e) {
     const d = e.data || {};
     const n = (x) => (x ? x.name : 'nobody');
     switch (e.type) {
-      case 'message.posted': return d.private ? 'sent a private message' : (d.kind === 'directive' ? 'posted a directive: ' : 'said: ') + String(d.body || '').slice(0, 120);
+      case 'message.posted': return d.private ? 'sent a private message' : (d.kind === 'directive' ? 'posted a directive: ' : 'said: ') + localTimes(String(d.body || '')).slice(0, 120);
       case 'todo.created': return `added to-do #${d.id} "${d.title}"`;
       case 'todo.claimed': return `claimed #${d.id} "${d.title}"` + (d.took_over_from ? ` (taken over from ${d.took_over_from})` : '');
       case 'todo.released': return d.lapsed ? `released #${d.id} "${d.title}" because ${n(d.released_from)} had not checked in` : `released #${d.id} "${d.title}"`;

@@ -27,6 +27,7 @@ button.danger { background:var(--bad); }
 button.small, select.small { font-size:12px; padding:2px 8px; }
 form { display:flex; gap:8px; flex-wrap:wrap; margin:6px 0; align-items:center; }
 form input { flex:1; min-width:120px; }
+form input[type=checkbox], form input[type=radio] { flex:0 0 auto; min-width:0; width:auto; }
 .stack { flex-direction:column; align-items:stretch; }
 .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
 .filters { display:flex; gap:8px; flex-wrap:wrap; align-items:center; font-size:13px; margin-bottom:8px; }
@@ -95,3 +96,12 @@ input.num { width:80px; flex:0 0 auto; min-width:0; }
 ol.small { font-size:12px; padding-left:20px; margin:4px 0; }
 .msg.debate { border-left:3px solid var(--accent); }
 .msg.system { font-size:13px; color:var(--muted); }
+/* narrow screens: nothing may push the page wider than the screen */
+select, label { max-width:100%; }
+.stack > * { min-width:0; }
+.card { min-width:0; overflow-wrap:anywhere; }
+@media (max-width:600px) {
+  header { flex-wrap:wrap; gap:4px 10px; padding:8px 12px; }
+  main { padding:10px; gap:10px; }
+  .card { padding:12px; }
+}
