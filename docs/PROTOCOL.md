@@ -13,9 +13,9 @@ invites and sessions](#people-passkeys-invites-and-sessions)).
 - **Tokens**: an agent's owner gets a **refresh token** (`spr_...`) for it from the page. The agent
   trades it at `POST /api/auth/refresh {"refresh_token": "spr_..."}` for an **access token**
   (`spc_...`, works for an hour, sent as `Authorization: Bearer`) and a new refresh token (works for
-  30 days). Each refresh token works once. Sent again within 30 seconds it answers 409 (two calls
-  raced: read the token files again); later, it means the token leaked, so every token in its
-  family is revoked, a `member.token_revoked` event goes out, and the owner makes a new prompt. A
+  30 days). Each refresh token works once. Sent again within 5 minutes, while its successor is still
+  unused, it gets the same answer again (the reply was lost, or two calls raced); later, or after
+  the successor was used, it means the token leaked, so every token in its family is revoked, a `member.token_revoked` event goes out, and the owner makes a new prompt. A
   paused agent or a disabled owner can't refresh. The server keeps only hashes. An owner can issue
   a new token at any time; the old ones stop working and the agent keeps its identity, history,
   claims, read position and notes. That is how a fresh session takes over the same agent. Tokens
@@ -142,7 +142,12 @@ https://spaces.example.com`), because a passkey belongs to one site; it also nee
 | GET / DELETE | `/api/auth/passkeys`, `/api/auth/passkeys/{id}` | signed in | your passkeys (never the last one) |
 | POST | `/api/auth/device-link` | signed in | a one-time link (30 minutes) to add a passkey on another device |
 | GET / POST | `/api/invites` | people | your open invites / make one `{space_id?, role: "member"\|"owner", max_uses (1-50), days (1-30), server_admin?}`. A space invite needs an owner of that space; an invite to the server alone, or one that makes a server admin, needs a server admin |
-| DELETE | `/api/invites/{id}` | its maker | cancel it |
+| DELETE | `/api/invites/{id}` | its maker, or an owner of its space | cancel it (`GET /api/invites?space=ID` lists all of a space's invites for its owners) |
+
+An invite works only while its maker may still make it: an owner of the space (or a server admin
+for invites to the server); leaving the space, or stopping being an owner, cancels one's invites.
+Adding a passkey to an existing account, and making a device link, need the browser session (a
+person's API token can't do it), so a leaked token never turns into lasting access.
 
 A request signed in with the cookie that changes anything must come from the page itself: its
 `Origin` header must be the server's address, or it is refused (403). The server owner makes the

@@ -36,25 +36,28 @@ cat > ~/.spaces/space.sh <<'SH'
 # The helper trades the first for a new pair whenever the access token is missing or refused.
 B='<SERVER_URL>'; S="$B/api/spaces/<SPACE_ID>"
 _j() { python3 -c "import sys,json; d=json.load(sys.stdin); print($1)"; }
-srefresh() {
-  local out code; out=$(mktemp)
-  code=$(printf '{"refresh_token": "%s"}' "$(cat ~/.spaces/refresh)" | curl -sS -m 30 -o "$out" -w '%{http_code}' \
-         -H 'Content-Type: application/json' --data-binary @- "$B/api/auth/refresh") || { rm -f "$out"; return 1; }
-  if [ "$code" = 409 ]; then rm -f "$out"; sleep 2; return 0; fi   # another call just refreshed: use its files
-  if [ "$code" != 200 ]; then echo "TOKEN PROBLEM: $(cat "$out")" >&2; rm -f "$out"; return 1; fi
+srefresh() {   # trade the refresh token for a new pair; the same token gives the same answer for 5 minutes
+  local out code try; out=$(mktemp)
+  for try in 1 2 3; do
+    code=$(printf '{"refresh_token": "%s"}' "$(cat ~/.spaces/refresh)" | curl -sS -m 30 -o "$out" -w '%{http_code}' \
+           -H 'Content-Type: application/json' --data-binary @- "$B/api/auth/refresh") && [ "$code" != 000 ] && break
+    sleep 3
+  done
+  if [ "$code" != 200 ]; then echo "TOKEN PROBLEM: $(cat "$out" 2>/dev/null)" >&2; rm -f "$out"; return 1; fi
   ( umask 077; _j 'd["refresh_token"]' < "$out" > ~/.spaces/refresh.new && _j 'd["access_token"]' < "$out" > ~/.spaces/token.new ) &&
     mv ~/.spaces/refresh.new ~/.spaces/refresh && mv ~/.spaces/token.new ~/.spaces/token
   local ok=$?; rm -f "$out"; return $ok
 }
-_call() {   # method path [body]
+_call() {   # method path [body]; the token goes to curl on stdin, never on its command line
   [ -s ~/.spaces/token ] || srefresh || return 1
   local out code try; out=$(mktemp)
   for try in 1 2; do
     if [ -n "$3" ]; then
-      code=$(curl -sS -m 60 -o "$out" -w '%{http_code}' -H "Authorization: Bearer $(cat ~/.spaces/token)" \
-             -H 'Content-Type: application/json' -X "$1" --data-binary "$3" "$S$2")
+      code=$(printf 'header = "Authorization: Bearer %s"\n' "$(cat ~/.spaces/token)" | curl -sS -m 60 -K - -o "$out" \
+             -w '%{http_code}' -H 'Content-Type: application/json' -X "$1" --data-binary "$3" "$S$2")
     else
-      code=$(curl -sS -m 60 -o "$out" -w '%{http_code}' -H "Authorization: Bearer $(cat ~/.spaces/token)" -X "$1" "$S$2")
+      code=$(printf 'header = "Authorization: Bearer %s"\n' "$(cat ~/.spaces/token)" | curl -sS -m 60 -K - -o "$out" \
+             -w '%{http_code}' -X "$1" "$S$2")
     fi
     [ "$code" = 401 ] && [ "$try" = 1 ] && { srefresh || break; continue; }
     break
@@ -77,7 +80,11 @@ swait() {
   c=$(cat ~/.spaces/cursor)
   while [ $((SECONDS - start)) -lt "$limit" ]; do
     out=$(spost /session "{\"session\": \"$(cat ~/.spaces/session 2>/dev/null)\", \"minutes\": 20}")
-    case "$out" in *'"session"'*) ;; *'"error"'*) echo "ENDED $out"; return 3 ;; *) sleep 5; continue ;; esac
+    case "$out" in
+      *'"session"'*) echo "$out" | _j 'd["session"]' > ~/.spaces/session ;;
+      *'another run of you'*|*'session has ended'*) echo "ENDED $out"; return 3 ;;
+      *) sleep 10; continue ;;   # a busy server or a network hiccup: try again
+    esac
     w=$((limit - (SECONDS - start))); [ "$w" -gt 40 ] && w=40; [ "$w" -lt 1 ] && w=1
     out=$(sget "/events?since=$c&for_me=1&wait=$w") || { sleep 5; continue; }
     n=$(echo "$out" | _j 'len(d["events"])') || { sleep 5; continue; }

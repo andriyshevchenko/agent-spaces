@@ -44,12 +44,14 @@ class TestRefresh(Base):
         b1 = [x for x in toks if x["name"] == "Bob's Claude"][0]
         self.assertEqual([t["kind"] for t in b1["active_tokens"]], ["refresh"])
 
-    def test_reuse_soon_is_a_race_later_is_theft(self):
+    def test_a_lost_reply_can_be_fetched_again_but_later_reuse_is_theft(self):
         rt = self.issue()
         st, out, _ = self.refresh(rt)
-        self.assertEqual(self.refresh(rt)[0], 409)                          # within the grace: no harm done
+        st2, again, _ = self.refresh(rt)                                     # the reply got lost: same answer
+        self.assertEqual(st2, 200)
+        self.assertEqual((again["access_token"], again["refresh_token"]), (out["access_token"], out["refresh_token"]))
         self.assertEqual(Client(self.base, out["access_token"]).st("GET", "/api/me"), 200)
-        self.sql("UPDATE credentials SET used_at=used_at-60 WHERE kind='refresh' AND used_at IS NOT NULL")
+        self.sql("UPDATE credentials SET used_at=used_at-400 WHERE kind='refresh' AND used_at IS NOT NULL")
         st, err, _ = self.refresh(rt)
         self.assertEqual(st, 401); self.assertIn("already used", err["error"])
         # the whole family stops: the access token and the newer refresh token
@@ -58,6 +60,12 @@ class TestRefresh(Base):
         evs = self.bob.ok("GET", self.S + "/events?types=member.token_revoked")["events"]
         self.assertEqual(evs[0]["data"]["member"]["id"], self.m_b1["id"])
         self.assertIn("credential.reuse_detected", [r["action"] for r in self.store.audit_log(20)])
+
+    def test_replay_after_the_successor_was_used_is_theft_even_soon(self):
+        rt = self.issue()
+        out = self.refresh(rt)[1]
+        self.assertEqual(self.refresh(out["refresh_token"])[0], 200)       # the agent moved on
+        self.assertEqual(self.refresh(rt)[0], 401)                           # someone else replays the old one
 
     def test_expiry(self):
         rt = self.issue()

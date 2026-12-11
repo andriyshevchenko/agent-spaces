@@ -136,7 +136,9 @@ class TestFailover(Base):
         self.alice.ok("PATCH", self.S, {"settings": {"coordinator_failover_minutes": 10}})
 
     def test_a_space_without_coordinator_gets_one(self):
-        self.alice.ok("PATCH", self.S, {"coordinator_id": None})
+        c = sqlite3.connect(self.db)   # a space that never had one (an owner who clears it on purpose gets time)
+        c.execute("UPDATE spaces SET coordinator_id=NULL"); c.execute("DELETE FROM events WHERE type='coordinator.changed'")
+        c.commit(); c.close()
         self.tick()
         self.assertEqual(self.coordinator(), "Bob's Claude")
         self.assertIn("had no coordinator", self.bob.ok("GET", self.S + "/messages?kind=system")["messages"][-1]["body"])

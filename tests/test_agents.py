@@ -153,6 +153,13 @@ class TestPromptsAndHelper(Base):
         self.assertEqual(sh("swait 30", timeout=60), (0, "NEWS"))
         sh("send")
         self.assertEqual(sh("sstart"), (0, "STARTED"))
+        # a long pause lets the lease lapse, but nobody took it: the run carries on with the same session
+        before = open(os.path.join(home, ".spaces", "session")).read().strip()
+        c = sqlite3.connect(self.db)
+        c.execute("UPDATE members SET session_until=? WHERE id=?", (time.time() - 1, self.m_b1["id"]))
+        c.commit(); c.close()
+        self.assertEqual(sh("swait 2", timeout=60), (2, "QUIET"))
+        self.assertEqual(open(os.path.join(home, ".spaces", "session")).read().strip(), before)
         # this run's lease runs out and another run takes over: the old one is told to stop
         c = sqlite3.connect(self.db)
         c.execute("UPDATE members SET session_until=? WHERE id=?", (time.time() - 1, self.m_b1["id"]))

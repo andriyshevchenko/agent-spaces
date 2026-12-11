@@ -48,7 +48,7 @@ it changes every restart and passkeys made on it stop working with it.)
 ## 3. Run it as a service
 
 ```bash
-echo 'SPACES_ORIGIN=https://spaces.example.com' | sudo tee /etc/default/agent-spaces
+printf 'SPACES_ORIGIN=https://spaces.example.com\nSPACES_CLIENT_IP_HEADER=CF-Connecting-IP\n' | sudo tee /etc/default/agent-spaces
 sudo cp /tmp/agent-spaces/deploy/agent-spaces.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now agent-spaces

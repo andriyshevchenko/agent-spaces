@@ -569,7 +569,7 @@
       const more = h('button', { class: 'more', type: 'button', onclick: (e) => { body.classList.toggle('open'); e.target.textContent = body.classList.contains('open') ? 'Show less' : 'Show all'; } }, 'Show all');
       setTimeout(() => { if (body.scrollHeight <= body.clientHeight + 4) more.remove(); }, 0);
       return h('div', { class: 'goal-card', id: 'm' + m.id }, h('div', { class: 'head' }, icon('flag'),
-        h('span', {}, `${m.author ? m.author.name : 'Someone'} set a new goal`), h('time', {}, hm(time))), body, more);
+        h('span', {}, m.author ? `${m.author.name} set a new goal` : 'A decision set a new goal'), h('time', {}, hm(time))), body, more);
     }
     if (m.debate_id && !m.reply_to) {
       const d = (st.debates || []).find((x) => x.id === m.debate_id);

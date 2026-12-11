@@ -13,7 +13,9 @@ Run `python3 spaces.py --help`.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -42,7 +44,7 @@ REFRESH_PREFIX = "spr_"      # an agent's refresh token: used once, for the next
 SESSION_PREFIX = "ses_"      # a person's browser session (cookie), made after a passkey sign-in
 ACCESS_MINUTES = 60          # an agent's access token works this long
 REFRESH_DAYS = 30            # an agent's refresh token works this long after it was issued (each refresh makes a new one)
-REFRESH_GRACE = 30           # seconds: a refresh token sent again this soon is a race between two calls, not theft
+REFRESH_GRACE = 300          # seconds: a refresh token sent again this soon gets the same answer again (a lost reply)
 SESSION_MAX_DAYS = 90        # a browser session slides with use, but never past this from the passkey sign-in
 # Refused anywhere in shared text. Only at the start of a word: "test_cases_with_long_names" is code, not a token.
 TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_\-])(?:spc|spr|ses)_[A-Za-z0-9_\-]{16,}")
@@ -351,6 +353,10 @@ CREATE TABLE IF NOT EXISTS sessions(
   last_used_at REAL,
   revoked_at REAL
 );
+CREATE TABLE IF NOT EXISTS meta(
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS invites(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   code_hash TEXT NOT NULL UNIQUE,
@@ -578,6 +584,7 @@ class Store:
         self.last_claim_sweep = 0.0
         self.last_coordinator_check = 0.0
         self.last_credential_sweep = 0.0
+        self.stopping = threading.Event()  # set when the server shuts down: waits return at once
         self.challenges = {}              # passkey ceremonies in progress (memory only)
         self.challenges_lock = threading.Lock()
         c = self.connect()
@@ -703,8 +710,16 @@ class Store:
             if r is None or r["revoked_at"] is not None:
                 return 401, "this refresh token isn't valid (any more); ask the agent's owner for a new prompt"
             if r["used_at"] is not None:
-                if t - r["used_at"] <= REFRESH_GRACE:
-                    return 409, "this refresh token was just used by another call; read your token files again"
+                # Sent again soon, while its successor is still unused: the reply was lost, or two calls raced.
+                # The successor pair is derived from this token, so the same answer can be given again.
+                access, refresh = self._successors(c, rt)
+                child = c.execute("SELECT * FROM credentials WHERE token_hash=?", (hash_token(refresh),)).fetchone()
+                if t - r["used_at"] <= REFRESH_GRACE and child is not None and child["used_at"] is None \
+                        and child["revoked_at"] is None:
+                    acc = c.execute("SELECT expires_at FROM credentials WHERE token_hash=?", (hash_token(access),)).fetchone()
+                    return 200, {"access_token": access, "refresh_token": refresh,
+                                 "expires_in": max(0, int((acc["expires_at"] if acc else t) - t)),
+                                 "refresh_expires_in": int(child["expires_at"] - t)}
                 c.execute("UPDATE credentials SET revoked_at=? WHERE family=? AND revoked_at IS NULL", (t, r["family"]))
                 self.audit(c, None, "credential.reuse_detected", account_id=r["account_id"], family=r["family"])
                 for m in c.execute("SELECT id, space_id FROM members WHERE account_id=? AND revoked=0", (r["account_id"],)).fetchall():
@@ -719,7 +734,7 @@ class Store:
             if r["disabled"] or owner_off:
                 return 401, "this account is paused or disabled"
             c.execute("UPDATE credentials SET used_at=?, last_used_at=? WHERE id=?", (t, t, r["id"]))
-            access, refresh = new_token(), REFRESH_PREFIX + secrets.token_urlsafe(32)
+            access, refresh = self._successors(c, rt)
             for tok, kind, exp in ((access, "access", t + ACCESS_MINUTES * 60), (refresh, "refresh", t + REFRESH_DAYS * 86400)):
                 c.execute("INSERT INTO credentials(account_id, token_hash, label, created_by, created_at, kind, expires_at, family) "
                           "VALUES(?,?,?,?,?,?,?,?)", (r["account_id"], hash_token(tok), r["label"], r["created_by"], t, kind, exp, r["family"]))
@@ -730,6 +745,21 @@ class Store:
         if status != 200:
             raise ApiError(status, out)
         return out
+
+    def _secret(self, c):
+        """A server secret, made once and kept in the database (only to derive refresh successors)."""
+        r = c.execute("SELECT value FROM meta WHERE key='secret'").fetchone()
+        if r is None:
+            c.execute("INSERT INTO meta(key, value) VALUES('secret', ?)", (secrets.token_urlsafe(32),))
+            r = c.execute("SELECT value FROM meta WHERE key='secret'").fetchone()
+        return r[0].encode()
+
+    def _successors(self, c, rt):
+        """The access and refresh tokens that follow a refresh token: computed from it with the server
+        secret, so nothing but hashes is stored and a lost reply can be repeated."""
+        key = self._secret(c)
+        mk = lambda label: base64.urlsafe_b64encode(hmac.new(key, (label + rt).encode(), hashlib.sha256).digest()).rstrip(b"=").decode()
+        return TOKEN_PREFIX + mk("access:"), REFRESH_PREFIX + mk("refresh:")
 
     def _sweep_credentials(self, c, t):
         """Expired access tokens and old used refresh tokens are kept a while (for reuse detection), then dropped."""
@@ -794,6 +824,9 @@ class Store:
             if a["kind"] != "human":
                 raise ApiError(400, "only people can be server admins")
             c.execute("UPDATE accounts SET server_admin=? WHERE id=?", (int(on), a["id"]))
+            if not on:   # their server-wide invites stop too
+                c.execute("UPDATE invites SET revoked_at=? WHERE created_by=? AND (space_id IS NULL OR server_admin=1) "
+                          "AND revoked_at IS NULL", (now(), a["id"]))
             self.audit(c, None, "account.server_admin", account_id=a["id"], on=on)
         self.write(fn)
 
@@ -973,6 +1006,18 @@ class Store:
             raise ApiError(410, "this invite link has been used up; ask for a new one")
         if r["space_id"] and not c.execute("SELECT 1 FROM spaces WHERE id=?", (r["space_id"],)).fetchone():
             raise ApiError(410, "the space this invite was for no longer exists")
+        # An invite is only as good as its maker's right to make it, now (CLI invites have no maker).
+        if r["created_by"] is not None:
+            maker = c.execute("SELECT * FROM accounts WHERE id=?", (r["created_by"],)).fetchone()
+            ok = maker is not None and not maker["disabled"]
+            if ok and r["space_id"]:
+                m = c.execute("SELECT role FROM members WHERE space_id=? AND account_id=? AND revoked=0",
+                              (r["space_id"], r["created_by"])).fetchone()
+                ok = m is not None and m["role"] == "admin"
+            if ok and (not r["space_id"] or r["server_admin"]):
+                ok = bool(maker["server_admin"])
+            if not ok:
+                raise ApiError(410, "whoever made this invite may no longer invite; ask an owner for a new one")
         return r
 
     @staticmethod
@@ -1211,21 +1256,32 @@ class Store:
         return self.write(fn, notify=False)
 
     def list_invites(self, acct, space_id=None):
+        """Your open invites; with a space you own, every open invite to that space (whoever made it)."""
         def fn(c):
-            sql = "SELECT * FROM invites WHERE created_by=? AND revoked_at IS NULL AND expires_at>? AND uses<max_uses"
-            args = [acct["id"], now()]
-            if space_id:
+            owner = space_id and c.execute("SELECT 1 FROM members WHERE space_id=? AND account_id=? AND revoked=0 "
+                                           "AND role='admin'", (space_id, acct["id"])).fetchone()
+            sql = "SELECT * FROM invites WHERE revoked_at IS NULL AND expires_at>? AND uses<max_uses"
+            args = [now()]
+            if owner:
                 sql += " AND space_id=?"; args.append(space_id)
+            else:
+                sql += " AND created_by=?"; args.append(acct["id"])
+                if space_id:
+                    sql += " AND space_id=?"; args.append(space_id)
             return {"invites": [{"id": r["id"], "space_id": r["space_id"], "role": role_out(r["role"]), "note": r["note"],
+                                 "by": (c.execute("SELECT name FROM accounts WHERE id=?", (r["created_by"],)).fetchone() or [None])[0],
                                  "uses": r["uses"], "max_uses": r["max_uses"], "expires_at": iso(r["expires_at"])}
                                 for r in c.execute(sql + " ORDER BY id DESC", args)]}
         return self.read(fn)
 
     def revoke_invite(self, acct, iid):
         def fn(c):
-            r = c.execute("SELECT * FROM invites WHERE id=? AND created_by=?", (iid, acct["id"])).fetchone()
-            if r is None:
-                raise ApiError(404, "no such invite of yours")
+            r = c.execute("SELECT * FROM invites WHERE id=?", (iid,)).fetchone()
+            owner = r is not None and r["space_id"] and c.execute(
+                "SELECT 1 FROM members WHERE space_id=? AND account_id=? AND revoked=0 AND role='admin'",
+                (r["space_id"], acct["id"])).fetchone()
+            if r is None or not (r["created_by"] == acct["id"] or owner):
+                raise ApiError(404, "no such invite of yours or of a space you own")
             c.execute("UPDATE invites SET revoked_at=? WHERE id=?", (now(), iid))
             self.audit(c, acct["id"], "invite.revoked", invite_id=iid)
             return {"ok": True}
@@ -1564,9 +1620,16 @@ class Store:
         return c.execute("SELECT COUNT(*) FROM members WHERE space_id=? AND role='admin' AND revoked=0",
                          (sid,)).fetchone()[0]
 
+    @staticmethod
+    def _cancel_invites(c, space_id, account_id):
+        """Someone who leaves a space, or stops owning it, can't let people in any more."""
+        c.execute("UPDATE invites SET revoked_at=? WHERE space_id=? AND created_by=? AND revoked_at IS NULL",
+                  (now(), space_id, account_id))
+
     def _revoke(self, c, r, actor_id, force=False):
         if not force and r["role"] == "admin" and self._admin_count(c, r["space_id"]) <= 1:
             raise ApiError(409, "a space needs at least one admin")
+        self._cancel_invites(c, r["space_id"], r["account_id"])
         c.execute("UPDATE members SET revoked=1, autonomous=0 WHERE id=?", (r["id"],))
         c.execute("UPDATE todos SET claimed_by=NULL, status=CASE WHEN status='in_progress' THEN 'open' ELSE status END "
                   "WHERE claimed_by=? AND deleted=0", (r["id"],))
@@ -1645,14 +1708,15 @@ class Store:
             self._set_coordinator(c, space_id, new, None)
         self.write(fn)
 
-    def _set_coordinator(self, c, sid, new, actor_id):
+    def _set_coordinator(self, c, sid, new, actor_id, deliberate=False):
         old = c.execute("SELECT coordinator_id FROM spaces WHERE id=?", (sid,)).fetchone()[0]
         if new is not None:
             c.execute("UPDATE members SET reports_to=NULL WHERE id=?", (new,))   # the root reports to no one
         c.execute("UPDATE spaces SET coordinator_id=? WHERE id=?", (new, sid))
         self._sync_deciders(c, sid, actor_id)
         if old != new:
-            self.event(c, sid, actor_id, "coordinator.changed", {"from": self.brief(c, old), "to": self.brief(c, new)})
+            self.event(c, sid, actor_id, "coordinator.changed", dict({"from": self.brief(c, old), "to": self.brief(c, new)},
+                                                                     **({"deliberate": True} if deliberate else {})))
 
     def api_update_member(self, me, member_id, body):
         allowed = {"role", "reports_to", "autonomous", "handoff", "team_id"}
@@ -1674,6 +1738,8 @@ class Store:
                 if r["role"] == "admin" and role != "admin" and self._admin_count(c, sid) <= 1:
                     raise ApiError(409, "a space needs at least one admin")
                 c.execute("UPDATE members SET role=? WHERE id=?", (role, r["id"]))
+                if role != "admin":
+                    self._cancel_invites(c, sid, r["account_id"])
                 public_change = True
             if "autonomous" in body:
                 self._set_autonomous(c, me, r, body["autonomous"])
@@ -2152,7 +2218,7 @@ class Store:
                 seen = self.version
             evs, cursor, more = self.events_since(me, since, limit, **filters)
             remaining = deadline - time.monotonic()
-            if evs or more or remaining <= 0:
+            if evs or more or remaining <= 0 or self.stopping.is_set():
                 return evs, cursor, more
             since = cursor
             with self.cond:
@@ -2200,24 +2266,27 @@ class Store:
                                   (new, sid)).fetchone() if is_int(new) else None
                     if r is None or r["kind"] != "agent":
                         raise ApiError(400, "the space coordinator must be an agent in this space")
-                self._set_coordinator(c, sid, new, me["id"])
+                self._set_coordinator(c, sid, new, me["id"], deliberate=new is None)
             old_goal = c.execute("SELECT goal FROM spaces WHERE id=?", (sid,)).fetchone()["goal"]
             if local_sets:
                 c.execute(f"UPDATE spaces SET {', '.join(local_sets)}, updated_at=? WHERE id=?", (*local_vals, now(), sid))
             out = self.space_out(c, c.execute("SELECT * FROM spaces WHERE id=?", (sid,)).fetchone())
             if "goal" in body and out["goal"] != old_goal:
-                # Everyone hears about a new goal where they read anyway: in the chat.
-                text = out["goal"] if len(out["goal"]) <= MAX_MESSAGE - 200 else out["goal"][:MAX_MESSAGE - 200] + "\n\n(…the full goal is on the Goal page)"
-                mid = c.execute("INSERT INTO messages(space_id,author_id,body,kind,recipients,mentions,created_at) "
-                                "VALUES(?,?,?,?,?,?,?)", (sid, me["id"], text or "(the goal is now empty)", "goal", "[]", "[]",
-                                                          now())).lastrowid
-                self.event(c, sid, me["id"], "message.posted",
-                           self.message_out(c, c.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()))
+                self._post_goal(c, sid, me["id"], out["goal"])
             self.event(c, sid, me["id"], "space.updated", {k: out[k] for k in ("name", "goal", "links", "settings", "archived")})
             if "archived" in body:
                 self.audit(c, me["account_id"], "space.archived" if body["archived"] else "space.unarchived", space_id=sid)
             return out
         return self.write(fn)
+
+    def _post_goal(self, c, sid, author_id, goal, debate_id=None):
+        """Everyone hears about a new goal where they read anyway: in the chat ('goal' messages are for everyone)."""
+        text = goal if len(goal) <= MAX_MESSAGE - 200 else goal[:MAX_MESSAGE - 200] + "\n\n(…the full goal is on the Goal page)"
+        mid = c.execute("INSERT INTO messages(space_id,author_id,body,kind,recipients,mentions,debate_id,created_at) "
+                        "VALUES(?,?,?,?,?,?,?,?)", (sid, author_id, text or "(the goal is now empty)", "goal", "[]", "[]",
+                                                    debate_id, now())).lastrowid
+        self.event(c, sid, author_id, "message.posted",
+                   self.message_out(c, c.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()))
 
     def delete_space(self, me, body):
         if me["role"] != "admin":
@@ -2591,7 +2660,7 @@ class Store:
                                     "(or until it ends its session); stop quietly and let it finish")
             if want is not None and not held and r["session_id"] != want:
                 raise ApiError(409, "that session has ended; start a new one without 'session'")
-            sid_ = want if held else secrets.token_urlsafe(9)
+            sid_ = want if (held or (want is not None and r["session_id"] == want)) else secrets.token_urlsafe(9)
             c.execute("UPDATE members SET session_id=?, session_until=?, last_seen_at=? WHERE id=?",
                       (sid_, t + mins * 60, t, me["id"]))
             return {"session": sid_, "until": iso(t + mins * 60)}
@@ -3308,6 +3377,7 @@ class Store:
             out = self.space_out(c, c.execute("SELECT * FROM spaces WHERE id=?", (sid,)).fetchone())
             self.event(c, sid, actor_id, "space.updated", dict({k: out[k] for k in ("name", "goal", "links", "settings", "archived")},
                                                                debate_id=d["id"]))
+            self._post_goal(c, sid, None, opt["goal"], d["id"])
 
     def _revert_actions(self, c, d, actor_id):
         """Undo what a decision did, where nobody has built on it yet."""
@@ -3325,6 +3395,7 @@ class Store:
                     out = self.space_out(c, c.execute("SELECT * FROM spaces WHERE id=?", (sid,)).fetchone())
                     self.event(c, sid, actor_id, "space.updated",
                                dict({k: out[k] for k in ("name", "goal", "links", "settings", "archived")}, debate_id=d["id"]))
+                    self._post_goal(c, sid, None, a["old_goal"], d["id"])
             c.execute("UPDATE debate_actions SET reverted=1 WHERE id=?", (a["id"],))
 
     def _maybe_finish_round(self, c, d, actor_id):
@@ -3724,6 +3795,12 @@ class Store:
                 if cur is not None and not cur["revoked"] and not cur["disabled"] and \
                         max(cur["last_seen_at"] or 0, since) >= limit:
                     continue   # still there, or appointed only recently
+            else:
+                # An owner who cleared the role on purpose gets the same time before an agent takes it.
+                last = c.execute("SELECT data, created_at FROM events WHERE space_id=? AND type='coordinator.changed' "
+                                 "ORDER BY seq DESC LIMIT 1", (sp["id"],)).fetchone()
+                if last is not None and json.loads(last["data"]).get("deliberate") and last["created_at"] >= limit:
+                    continue
             cand = c.execute(
                 "SELECT m.* FROM members m JOIN accounts a ON a.id=m.account_id JOIN accounts o ON o.id=a.owner_account_id "
                 "WHERE m.space_id=? AND m.kind='agent' AND m.revoked=0 AND m.autonomous=1 AND a.disabled=0 AND o.disabled=0 "
@@ -3951,6 +4028,9 @@ class RateLimiter:
             return True
         t = time.monotonic()
         with self.lock:
+            if len(self.hits) > 20000:   # forget everyone idle for a minute, so the table can't grow without end
+                for k in [k for k, q in self.hits.items() if not q or t - q[-1] > 60]:
+                    del self.hits[k]
             q = self.hits[key]
             while q and t - q[0] > 60:
                 q.popleft()
@@ -4228,8 +4308,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def client_ip(self):
         ip = self.client_address[0] if self.client_address else ""
-        if ip in ("127.0.0.1", "::1"):   # behind the tunnel every request comes from here
-            ip = self.headers.get("CF-Connecting-IP") or ip
+        hdr = self.server.client_ip_header
+        if hdr and ip in ("127.0.0.1", "::1"):   # behind the tunnel every request comes from here
+            ip = (self.headers.get(hdr) or ip).strip()[:64]
         return ip
 
     def session_cookie(self, token, clear=False, max_age=None):
@@ -4337,10 +4418,12 @@ class Handler(BaseHTTPRequestHandler):
             out = st.accept_invite(acct, params["code"])
         elif name == "link_info":
             out = st.link_info(params["code"])
+        # A new passkey for an existing person comes only from a browser signed in with a passkey (or a
+        # one-time link): an API token alone must never turn into lasting access.
         elif name == "register_options":
-            out = st.register_options(acct if acct and acct["kind"] == "human" else None, body, self.rp())
+            out = st.register_options(acct if acct and acct["kind"] == "human" and self.via_cookie else None, body, self.rp())
         elif name == "register_verify":
-            token, out = st.register_verify(acct if acct and acct["kind"] == "human" else None, body, self.rp())
+            token, out = st.register_verify(acct if acct and acct["kind"] == "human" and self.via_cookie else None, body, self.rp())
             if token:
                 extra = {"Set-Cookie": self.session_cookie(token)}
         elif name == "login_options":
@@ -4358,6 +4441,8 @@ class Handler(BaseHTTPRequestHandler):
         elif name == "remove_passkey":
             out = st.remove_passkey(acct, int(params["pid"]))
         elif name == "device_link":
+            if not self.via_cookie:
+                raise ApiError(403, "make a sign-in link from the page, signed in with your passkey")
             out = st.api_device_link(acct)
         elif name == "list_invites":
             q = parse_qs(urlsplit(self.path).query)
@@ -4620,12 +4705,14 @@ class SpacesServer(ThreadingHTTPServer):
     allow_reuse_address = True
     request_queue_size = 128
 
-    def __init__(self, addr, store: Store, rate=DEFAULT_RATE, quiet=False, max_connections=MAX_CONNECTIONS, origin=None):
+    def __init__(self, addr, store: Store, rate=DEFAULT_RATE, quiet=False, max_connections=MAX_CONNECTIONS, origin=None,
+                 client_ip_header=None):
         super().__init__(addr, Handler)
         self.store = store
         self.origin = (origin or "").rstrip("/") or None
         self.limiter = RateLimiter(rate)
         self.ip_limiter = RateLimiter(AUTH_RATE if rate else 0)
+        self.client_ip_header = client_ip_header
         self.streams = defaultdict(int)
         self.quiet = quiet
         self.slots = threading.BoundedSemaphore(max_connections)
@@ -4643,6 +4730,7 @@ class SpacesServer(ThreadingHTTPServer):
 
     def server_close(self):
         self.ticker_stop.set()
+        self.store.stopping.set()
         with self.store.cond:          # wake long-polls and live views, so they end now
             self.store.version += 1
             self.store.cond.notify_all()
@@ -4729,6 +4817,9 @@ def main(argv=None):
     s.add_argument("--quiet", action="store_true")
     s.add_argument("--origin", default=os.environ.get("SPACES_ORIGIN"),
                    help="the public address people open, e.g. https://spaces.example.com (needed for passkeys)")
+    s.add_argument("--client-ip-header", default=os.environ.get("SPACES_CLIENT_IP_HEADER"),
+                   help="behind a proxy on this machine: the header with the visitor's address, e.g. CF-Connecting-IP "
+                        "for a Cloudflare Tunnel (only trusted on requests from 127.0.0.1)")
 
     s = sub.add_parser("create-account", help="create a person or agent account and print its token once")
     s.add_argument("--name", required=True)
@@ -4794,7 +4885,8 @@ def main(argv=None):
     store = Store(a.db)
     try:
         if a.cmd == "serve":
-            srv = SpacesServer((a.host, a.port), store, rate=a.rate, quiet=a.quiet, origin=a.origin)
+            srv = SpacesServer((a.host, a.port), store, rate=a.rate, quiet=a.quiet, origin=a.origin,
+                               client_ip_header=a.client_ip_header)
             if a.origin and not passkeys.AVAILABLE:
                 print("warning: the 'cryptography' package is missing, so people can't sign in with passkeys "
                       "(Ubuntu: apt install python3-cryptography)", file=sys.stderr)
