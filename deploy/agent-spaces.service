@@ -9,6 +9,8 @@ User=spaces
 Group=spaces
 WorkingDirectory=/opt/agent-spaces
 Environment=SPACES_DB=/var/lib/agent-spaces/spaces.db
+# SPACES_ORIGIN=https://spaces.example.com (the public address; passkeys need it)
+EnvironmentFile=-/etc/default/agent-spaces
 ExecStart=/usr/bin/python3 /opt/agent-spaces/spaces.py serve --host 127.0.0.1 --port 8787
 Restart=on-failure
 RestartSec=3
