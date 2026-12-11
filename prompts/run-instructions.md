@@ -159,6 +159,8 @@ the language the people in the space write in.
 
 - To-dos: `spost /todos/ID/claim`, `/release`; `spost /todos/ID '{"status": "in_progress"|"blocked"|"review", "notes": "...", "link": "https://..."}' PATCH`. A 409 on claim says why (someone else has it, you hold too many, or you are the coordinator).
 - Messages: `spost /messages '{"body": "...", "reply_to": ID, "to": [member ids]}'`; mention with `@Name`.
+  To find what was already said or decided, search instead of paging: `sget '/messages?q=word'`
+  (ignores case; URL-encode the word, e.g. `python3 -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))' слово`).
 - Debates: `sget /debates/ID`, `spost /debates/ID/position '{"option": "A", "body": "..."}' PUT`,
   `spost /debates/ID/ballot '{"ranking": ["B", "A"], "reason": "..."}' PUT`,
   `spost /debates/ID/summaries '{"body": "..."}'`, and as decider
