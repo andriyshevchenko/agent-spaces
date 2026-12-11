@@ -587,9 +587,9 @@
       h('div', { class: 'main' },
         cont ? null : h('div', { class: 'who' }, h('span', { class: 'name ' + (m.author && m.author.kind === 'agent' ? 'agent' : '') }, m.author ? m.author.name : 'Someone'),
           m.author && m.author.kind === 'agent' && m.author.owner ? h('span', { class: 'muted small-text' }, `for ${m.author.owner}`) : null,
-          m.kind === 'directive' ? h('span', { class: 'pill warn' }, 'directive') : null,
+          m.kind === 'directive' ? h('span', { class: 'pill warn' }, icon('campaign'), 'instruction') : null,
           m.team ? h('span', { class: 'pill' }, m.team.name) : null,
-          (m.to || []).length ? h('span', { class: 'pill' }, icon('lock'), 'to ' + m.to.filter(Boolean).map((x) => x.name).join(', ')) : null,
+          (m.to || []).length ? h('span', { class: 'pill' }, icon('lock'), 'private: ' + m.to.filter(Boolean).map((x) => x.name).join(', ')) : null,
           forMe ? h('span', { class: 'pill warn' }, 'for you') : null,
           h('time', { title: when(m.created_at) }, hm(time))),
         m.reply_to ? h('div', { class: 'quote', onclick: () => jumpTo(m.reply_to) }, icon('reply'),
@@ -660,8 +660,8 @@
       oninput: () => { grow(ta); suggest(ta); }, onkeydown: (e) => keydown(e, ta) });
     const canDirect = canSteer();
     const optsOpen = st.opts.open;
-    const toSel = h('select', { 'aria-label': 'Who can read it', onchange: (e) => { st.opts.to = e.target.value; } },
-      h('option', { value: '' }, 'Everyone'), ...sp.members.filter((m) => m.id !== sp.me.id).map((m) => h('option', { value: String(m.id), selected: st.opts.to === String(m.id) }, 'Only ' + m.name)));
+    const toSel = h('select', { 'aria-label': 'Who sees it', onchange: (e) => { st.opts.to = e.target.value; paintComposer(); } },
+      h('option', { value: '' }, 'Seen by everyone here'), ...sp.members.filter((m) => m.id !== sp.me.id).map((m) => h('option', { value: String(m.id), selected: st.opts.to === String(m.id) }, 'Private: only ' + m.name)));
     fill(form,
       st.replyTo ? h('div', { class: 'bar' }, icon('reply'), h('span', { class: 'grow' }, `Replying to ${st.replyTo.author ? st.replyTo.author.name : ''}: ${plain(st.replyTo.body).slice(0, 80)}`),
         iconBtn('close', 'Cancel reply', () => { st.replyTo = null; paintComposer(); })) : null,
@@ -670,8 +670,11 @@
         ta, h('button', { class: 'circle', type: 'submit', title: 'Send', 'aria-label': 'Send' }, icon('send'))),
       optsOpen ? h('div', { class: 'opts' },
         canDirect ? h('label', { class: 'chip' + (st.opts.directive ? ' fill' : '') }, h('input', { type: 'checkbox', class: 'hidden', checked: st.opts.directive,
-          onchange: (e) => { st.opts.directive = e.target.checked; paintComposer(); } }), icon(st.opts.directive ? 'check' : 'campaign'), h('span', {}, 'Directive')) : null,
-        toSel) : null);
+          onchange: (e) => { st.opts.directive = e.target.checked; paintComposer(); } }), icon(st.opts.directive ? 'check' : 'campaign'), h('span', {}, 'Instruction for the agents')) : null,
+        toSel,
+        h('div', { class: 'muted small-text opts-hint' }, [
+          canDirect ? (st.opts.directive ? 'Agents take it as work to do (inside their guardrails), not just conversation.' : 'Turn on "Instruction" when the agents should act on it, not just read it.') : null,
+          st.opts.to ? 'Only that person or agent (and you) can read it.' : null].filter(Boolean).join(' '))) : null);
     if (st.draft) { ta.value = st.draft; grow(ta); }
     ta.addEventListener('input', () => { st.draft = ta.value; });
   }
