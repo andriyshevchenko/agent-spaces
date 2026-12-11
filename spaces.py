@@ -32,22 +32,24 @@ from urllib.parse import parse_qs, unquote, urlsplit
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import passkeys  # noqa: E402  (next to this file)
 
-VERSION = "5.0.0"
+VERSION = "5.1.0"
 AGENT_MIN_ROUND = 30          # minutes: each round of a debate an agent opens
 MAX_VOTE_CHANGES = 10         # per voter per debate
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 MODES = ("council", "hierarchy")   # how a space decides; fixed when the space is created
 MAX_CHAIN = 400               # steps followed up a chain of command
 
 TOKEN_PREFIX = "spc_"        # an API token: an agent's hour-long access token, or a CLI token
-REFRESH_PREFIX = "spr_"      # an agent's refresh token: used once, for the next access + refresh pair
+REFRESH_PREFIX = "spr_"      # an agent's refresh token (before version 5.1): used once, for the next access + refresh pair
+KEY_PREFIX = "spk_"          # an agent's key: kept in the agent's environment settings, traded for hour-long access tokens
+KEY_ACCESS_LIMIT = 20        # an agent key's access tokens valid at once; trading it again retires the oldest
 SESSION_PREFIX = "ses_"      # a person's browser session (cookie), made after a passkey sign-in
 ACCESS_MINUTES = 60          # an agent's access token works this long
 REFRESH_DAYS = 30            # an agent's refresh token works this long after it was issued (each refresh makes a new one)
 REFRESH_GRACE = 300          # seconds: a refresh token sent again this soon gets the same answer again (a lost reply)
 SESSION_MAX_DAYS = 90        # a browser session slides with use, but never past this from the passkey sign-in
 # Refused anywhere in shared text. Only at the start of a word: "test_cases_with_long_names" is code, not a token.
-TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_\-])(?:spc|spr|ses)_[A-Za-z0-9_\-]{16,}")
+TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_\-])(?:spc|spr|spk|ses)_[A-Za-z0-9_\-]{16,}")
 SESSION_COOKIE = "spaces_session"
 SESSION_DAYS = 30            # a browser stays signed in this long
 INVITE_DAYS_DEFAULT = 7
@@ -135,7 +137,8 @@ CREATE TABLE IF NOT EXISTS credentials(
   kind TEXT NOT NULL DEFAULT 'static',
   expires_at REAL,
   family TEXT,
-  used_at REAL
+  used_at REAL,
+  space_id TEXT
 );
 CREATE TABLE IF NOT EXISTS spaces(
   id TEXT PRIMARY KEY,
@@ -415,6 +418,10 @@ MIGRATE_TO_6_CREDENTIALS = (
     "ALTER TABLE credentials ADD COLUMN family TEXT",
     "ALTER TABLE credentials ADD COLUMN used_at REAL",
 )
+# Version 7: an agent's key belongs to one space, so a new key there leaves its other spaces working.
+MIGRATE_TO_7_CREDENTIALS = (
+    "ALTER TABLE credentials ADD COLUMN space_id TEXT",
+)
 MIGRATE_3_TO_4_DEBATES = (
     "ALTER TABLE debates ADD COLUMN method TEXT NOT NULL DEFAULT 'vote'",
     "ALTER TABLE debates ADD COLUMN decider_id INTEGER REFERENCES members(id)",
@@ -435,6 +442,12 @@ def iso(ts):
         return None
     # milliseconds, so the page can put chat messages and to-do changes made in the same second in order
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def agent_slug(name: str, member_id: int) -> str:
+    """A name fit for a git branch: "Andriy's Claude" -> "andriys-claude"."""
+    s = re.sub(r"[^a-z0-9]+", "-", re.sub(r"['\u2019`]", "", name.lower())).strip("-")[:40].strip("-")
+    return s or f"agent-{member_id}"
 
 
 def hash_token(token: str) -> str:
@@ -591,11 +604,11 @@ class Store:
         try:
             c.execute("PRAGMA journal_mode=WAL")
             v = c.execute("PRAGMA user_version").fetchone()[0]
-            if v in (2, 3, 4, 5):   # 2 gains teams and debates; 2-3 the hierarchy mode; 2-4 leases; all of them token refresh
+            if v in (2, 3, 4, 5, 6):   # 2 gains teams and debates; 2-3 the hierarchy mode; 2-4 leases; 2-5 token refresh; all keys per space
                 c.execute("BEGIN IMMEDIATE")
                 for sql in (MIGRATE_2_TO_3 if v == 2 else ()) + (MIGRATE_TO_4_SPACES if v < 4 else ()) + \
                         (MIGRATE_3_TO_4_DEBATES if v == 3 else ()) + (MIGRATE_TO_5_MEMBERS if v < 5 else ()) + \
-                        MIGRATE_TO_6_CREDENTIALS:
+                        (MIGRATE_TO_6_CREDENTIALS if v < 6 else ()) + MIGRATE_TO_7_CREDENTIALS:
                     c.execute(sql)
                 # claim_ttl_hours became claim_ttl_minutes; keep each space's choice (0 stays "never")
                 for sp_id, raw in c.execute("SELECT id, settings FROM spaces").fetchall():
@@ -675,25 +688,80 @@ class Store:
         return out
 
     # -- accounts and credentials -------------------------------------------------
-    def _issue_credential(self, c, account_id, by_account, label="", keep_others=False, refresh=False):
-        """A token for an account. refresh=True (agents, from the page or API): a refresh token that the
-        agent trades for an hour-long access token and a new refresh token. Otherwise a token that
-        doesn't expire (the server owner's CLI, people's own API tokens)."""
+    def _issue_credential(self, c, account_id, by_account, label="", keep_others=False, agent_key=False, space_id=None):
+        """A token for an account. agent_key=True (agents, from the page or API): a key that rides in the
+        agent's scheduled task (each run starts in a fresh workspace) and is traded for hour-long access
+        tokens; it opens nothing by itself. Given a space, the key belongs to it: replacing it there
+        leaves the agent's keys for its other spaces alone. Otherwise a token that doesn't expire (the
+        server owner's CLI, people's own API tokens)."""
         if not keep_others:
-            c.execute("UPDATE credentials SET revoked_at=? WHERE account_id=? AND revoked_at IS NULL",
-                      (now(), account_id))
-        if refresh:
-            token = REFRESH_PREFIX + secrets.token_urlsafe(32)
-            c.execute("INSERT INTO credentials(account_id, token_hash, label, created_by, created_at, kind, expires_at, family) "
-                      "VALUES(?,?,?,?,?,?,?,?)", (account_id, hash_token(token), label, by_account, now(), "refresh",
-                                                  now() + REFRESH_DAYS * 86400, secrets.token_urlsafe(12)))
+            t = now()
+            if agent_key and space_id is not None:
+                # this space's old keys, the account's tokens that aren't another space's key, and their access tokens
+                fams = [r[0] for r in c.execute(
+                    "SELECT family FROM credentials WHERE account_id=? AND revoked_at IS NULL AND family IS NOT NULL "
+                    "AND kind IN ('key','refresh') AND (kind='refresh' OR space_id IS NULL OR space_id=?)",
+                    (account_id, space_id)).fetchall()]
+                c.execute("UPDATE credentials SET revoked_at=? WHERE account_id=? AND revoked_at IS NULL AND "
+                          "kind NOT IN ('key','access')", (t, account_id))
+                c.execute("UPDATE credentials SET revoked_at=? WHERE account_id=? AND revoked_at IS NULL AND kind='key' "
+                          "AND (space_id IS NULL OR space_id=?)", (t, account_id, space_id))
+                c.execute("UPDATE credentials SET revoked_at=? WHERE account_id=? AND revoked_at IS NULL AND kind='access' "
+                          "AND (family IS NULL OR family IN (SELECT value FROM json_each(?)))", (t, account_id, json.dumps(fams)))
+            else:
+                c.execute("UPDATE credentials SET revoked_at=? WHERE account_id=? AND revoked_at IS NULL",
+                          (t, account_id))
+        if agent_key:
+            token = KEY_PREFIX + secrets.token_urlsafe(32)
+            c.execute("INSERT INTO credentials(account_id, token_hash, label, created_by, created_at, kind, family, space_id) "
+                      "VALUES(?,?,?,?,?,?,?,?)", (account_id, hash_token(token), label, by_account, now(), "key",
+                                                  secrets.token_urlsafe(12), space_id))
         else:
             token = new_token()
             c.execute("INSERT INTO credentials(account_id, token_hash, label, created_by, created_at) VALUES(?,?,?,?,?)",
                       (account_id, hash_token(token), label, by_account, now()))
         self.audit(c, by_account, "credential.issued", account_id=account_id, label=label, kept_others=keep_others,
-                   refresh=refresh)
+                   agent_key=agent_key, space=space_id)
         return token
+
+    def key_token(self, body, allow=lambda key_hash: True):
+        """Trade an agent key for an access token that works for an hour. The key itself opens nothing else.
+        A key that doesn't work is turned away before the write lock; allow(key hash) limits a working one."""
+        k = body.get("key")
+        if not isinstance(k, str) or not k.startswith(KEY_PREFIX) or len(k) > 200:
+            raise ApiError(400, "send {\"key\": \"spk_...\"}")
+        kh = hash_token(k)
+        if self.read(lambda c: c.execute("SELECT 1 FROM credentials WHERE token_hash=? AND kind='key' AND revoked_at IS NULL",
+                                         (kh,)).fetchone()) is None:
+            raise ApiError(401, "this key isn't valid (any more); the agent's owner makes a new one on the People tab")
+        if not allow(kh):
+            raise ApiError(429, "this key is traded too often; wait a minute")
+
+        def fn(c):
+            r = c.execute("SELECT cr.*, a.disabled, a.owner_account_id FROM credentials cr JOIN accounts a ON "
+                          "a.id=cr.account_id WHERE cr.token_hash=? AND cr.kind='key'", (hash_token(k),)).fetchone()
+            if r is None or r["revoked_at"] is not None:
+                return 401, "this key isn't valid (any more); the agent's owner makes a new one on the People tab"
+            owner_off = r["owner_account_id"] is not None and c.execute(
+                "SELECT disabled FROM accounts WHERE id=?", (r["owner_account_id"],)).fetchone()[0]
+            if r["disabled"] or owner_off:
+                return 401, "this agent is paused or its owner's account is disabled"
+            t = now()
+            live = c.execute("SELECT id FROM credentials WHERE family=? AND kind='access' AND revoked_at IS NULL AND "
+                             "expires_at>? ORDER BY created_at DESC, id DESC", (r["family"], t)).fetchall()
+            for old in live[KEY_ACCESS_LIMIT - 1:]:
+                c.execute("UPDATE credentials SET revoked_at=? WHERE id=?", (t, old["id"]))
+            access = new_token()
+            c.execute("INSERT INTO credentials(account_id, token_hash, label, created_by, created_at, kind, expires_at, family) "
+                      "VALUES(?,?,?,?,?,?,?,?)", (r["account_id"], hash_token(access), r["label"], r["created_by"], t,
+                                                  "access", t + ACCESS_MINUTES * 60, r["family"]))
+            c.execute("UPDATE credentials SET last_used_at=? WHERE id=?", (t, r["id"]))
+            c.execute("UPDATE accounts SET last_seen_at=? WHERE id=?", (t, r["account_id"]))
+            return 200, {"access_token": access, "expires_in": ACCESS_MINUTES * 60}
+        status, out = self.write(fn, notify=False)
+        if status != 200:
+            raise ApiError(status, out)
+        return out
 
     def refresh_token(self, body):
         """Trade a refresh token for a new access token (an hour) and a new refresh token. Each refresh
@@ -767,7 +835,8 @@ class Store:
         c.execute("DELETE FROM credentials WHERE kind='refresh' AND (used_at < ? OR expires_at < ?)",
                   (t - REFRESH_DAYS * 86400, t - REFRESH_DAYS * 86400))
 
-    def _create_account(self, c, name, kind, owner_account_id, by_account, server_admin=False, with_token=True, refresh=False):
+    def _create_account(self, c, name, kind, owner_account_id, by_account, server_admin=False, with_token=True, agent_key=False,
+                        space_id=None):
         name = check_name(name)
         if kind not in ("human", "agent"):
             raise ApiError(400, "kind must be 'human' or 'agent'")
@@ -783,7 +852,8 @@ class Store:
                          int(server_admin and kind == "human"), now()))
         self.audit(c, by_account, "account.created", account_id=cur.lastrowid, name=name, kind=kind,
                    owner_account_id=owner_account_id)
-        return cur.lastrowid, (self._issue_credential(c, cur.lastrowid, by_account, "first token", refresh=refresh) if with_token else None)
+        return cur.lastrowid, (self._issue_credential(c, cur.lastrowid, by_account, "first token", agent_key=agent_key,
+                                                                  space_id=space_id) if with_token else None)
 
     def create_account(self, name, kind, owner=None, server_admin=False):
         """CLI path. Returns (account_id, token)."""
@@ -836,11 +906,19 @@ class Store:
         keep = body.get("keep_others", False)
         if not isinstance(keep, bool):
             raise ApiError(400, "'keep_others' must be true or false")
+        space = body.get("space")
+        if space is not None and not (isinstance(space, str) and 0 < len(space) <= 100):
+            raise ApiError(400, "'space' is the id of a space the agent is in")
 
         def fn(c):
             a = self._account_target(c, acct, target)
-            token = self._issue_credential(c, a["id"], acct["id"], label, keep, refresh=a["kind"] == "agent")
-            for m in c.execute("SELECT id, space_id FROM members WHERE account_id=? AND revoked=0", (a["id"],)).fetchall():
+            if space is not None and (a["kind"] != "agent" or c.execute(
+                    "SELECT 1 FROM members WHERE space_id=? AND account_id=? AND revoked=0", (space, a["id"])).fetchone() is None):
+                raise ApiError(400, "'space' is the id of a space the agent is in")
+            token = self._issue_credential(c, a["id"], acct["id"], label, keep, agent_key=a["kind"] == "agent",
+                                           space_id=space)
+            for m in c.execute("SELECT id, space_id FROM members WHERE account_id=? AND revoked=0 AND "
+                               "(? IS NULL OR space_id=?)", (a["id"], space, space)).fetchall():
                 self.event(c, m["space_id"], self._actor_in(c, m["space_id"], acct["id"]), "member.token_issued",
                            {"member": self.brief(c, m["id"]), "others_revoked": not keep})
             return {"account": self.account_out(c, a), "token": token,
@@ -1339,7 +1417,7 @@ class Store:
             o = c.execute("SELECT id, name FROM accounts WHERE id=?", (a["owner_account_id"],)).fetchone()
             out["owner"] = {"id": o["id"], "name": o["name"]} if o else None
         creds = c.execute("SELECT id, label, created_at, last_used_at, kind, expires_at FROM credentials "
-                          "WHERE account_id=? AND revoked_at IS NULL AND used_at IS NULL AND kind IN ('static','refresh') "
+                          "WHERE account_id=? AND revoked_at IS NULL AND used_at IS NULL AND kind IN ('static','refresh','key') "
                           "AND (expires_at IS NULL OR expires_at > ?) ORDER BY id", (a["id"], now())).fetchall()
         out["active_tokens"] = [{"id": r["id"], "label": r["label"], "created_at": iso(r["created_at"]),
                                  "last_used_at": iso(r["last_used_at"]), "kind": r["kind"],
@@ -1597,7 +1675,8 @@ class Store:
                 owner_acc = None
                 if kind == "agent":
                     owner_acc = acct["id"]   # you can only create agents that are yours
-                aid, token = self._create_account(c, body.get("name"), kind, owner_acc, acct["id"], refresh=kind == "agent")
+                aid, token = self._create_account(c, body.get("name"), kind, owner_acc, acct["id"], agent_key=kind == "agent",
+                                                  space_id=sid)
                 a = c.execute("SELECT * FROM accounts WHERE id=?", (aid,)).fetchone()
             r = role or ("planner" if a["kind"] == "human" else "member")
             if not admin:
@@ -3885,6 +3964,8 @@ class Store:
                     fam = c.execute("SELECT family, MAX(created_at) AS issued FROM credentials WHERE account_id=? AND "
                                     "kind='refresh' AND revoked_at IS NULL GROUP BY family ORDER BY issued DESC LIMIT 1",
                                     (m["account_id"],)).fetchone()
+                    key = c.execute("SELECT created_at, last_used_at FROM credentials WHERE account_id=? AND kind='key' "
+                                    "AND revoked_at IS NULL ORDER BY id DESC LIMIT 1", (m["account_id"],)).fetchone()
                     access = c.execute("SELECT MAX(expires_at) FROM credentials WHERE account_id=? AND kind='access' "
                                        "AND revoked_at IS NULL", (m["account_id"],)).fetchone()[0]
                     static = c.execute("SELECT COUNT(*) FROM credentials WHERE account_id=? AND kind='static' AND "
@@ -3899,7 +3980,9 @@ class Store:
                                 "autonomous": bool(m["autonomous"]), "paused": bool(m["acct_disabled"] or m["owner_disabled"]),
                                 "working_until": iso(m["active_until"]) if m["active_until"] and m["active_until"] > t else None,
                                 "lease_until": iso(lease), "team": (self.team_brief(c, m["team_id"]) or {}).get("name"),
-                                "tokens": {"refresh_issued": ago_s(fam["issued"]) if fam else None,
+                                "tokens": {"key_issued": ago_s(key["created_at"]) if key else None,
+                                           "key_last_traded": ago_s(key["last_used_at"]) if key else None,
+                                           "refresh_issued": ago_s(fam["issued"]) if fam else None,
                                            "last_refresh": ago_s(refreshed), "access_valid_until": iso(access) if access and access > t else None,
                                            "static_tokens": static, "revoked_for_reuse_this_week": revoked_for_reuse},
                                 "guardrails_version": c.execute("SELECT MAX(version) FROM guardrails WHERE member_id=?", (m["id"],)).fetchone()[0] or 0,
@@ -4024,6 +4107,17 @@ class RateLimiter:
         self.per_minute = per_minute
         self.hits = defaultdict(deque)
         self.lock = threading.Lock()
+
+    def blocked(self, key) -> bool:
+        """Whether key has used up its minute, without counting this as a hit."""
+        if self.per_minute <= 0:
+            return False
+        t = time.monotonic()
+        with self.lock:
+            q = self.hits.get(key)
+            while q and t - q[0] > 60:
+                q.popleft()
+            return bool(q) and len(q) >= self.per_minute
 
     def allow(self, key) -> bool:
         if self.per_minute <= 0:
@@ -4374,6 +4468,7 @@ class Handler(BaseHTTPRequestHandler):
         ("POST", r"/api/auth/login/verify", "login_verify", "public"),
         ("POST", r"/api/auth/logout", "logout", "required"),
         ("POST", r"/api/auth/refresh", "refresh", "public"),
+        ("POST", r"/api/auth/token", "key_token", "public"),
         ("GET", r"/api/auth/passkeys", "passkeys", "required"),
         ("DELETE", r"/api/auth/passkeys/(?P<pid>\d{1,15})", "remove_passkey", "required"),
         ("POST", r"/api/auth/device-link", "device_link", "required"),
@@ -4401,6 +4496,11 @@ class Handler(BaseHTTPRequestHandler):
         if acct is not None:
             if not self.server.limiter.allow(acct["id"]):
                 raise ApiError(429, "too many requests; slow down")
+        elif name == "key_token":
+            # agents trading their key often share a cloud's addresses: a working key is limited per key,
+            # and only failed attempts count against the address
+            if self.server.key_fail_limiter.blocked(self.client_ip()):
+                raise ApiError(429, "too many failed attempts from here; wait a minute")
         elif not self.server.ip_limiter.allow(self.client_ip()):
             raise ApiError(429, "too many sign-in attempts from here; wait a minute")
         if need == "public" and self.command not in ("GET", "HEAD"):
@@ -4435,6 +4535,13 @@ class Handler(BaseHTTPRequestHandler):
             extra = {"Set-Cookie": self.session_cookie(token)}
         elif name == "refresh":
             out = st.refresh_token(body)
+        elif name == "key_token":
+            try:
+                out = st.key_token(body, lambda kh: self.server.limiter.allow(("key", kh)))
+            except ApiError as e:
+                if e.status in (400, 401):
+                    self.server.key_fail_limiter.allow(self.client_ip())   # counts the failure
+                raise
         elif name == "logout":
             out = st.end_session(acct, everywhere=body.get("everywhere") is True)
             extra = {"Set-Cookie": self.session_cookie("", clear=True)}
@@ -4582,12 +4689,13 @@ class Handler(BaseHTTPRequestHandler):
         return self.store.end_agent_session(me, body)
 
     def api_agent_prompts(self, acct, me, body, q, mid):
-        """The start-up prompt and the routine for one of your agents, filled in except for the token
-        (the page puts in a fresh token when it issues one)."""
+        """The start-up prompt and the routine for one of your agents, filled in except for the key
+        (the page puts in a fresh key when it makes one; the routine carries it, as each scheduled
+        run starts in a fresh workspace)."""
         v = self.store.prompt_values(me, int(mid))
         base = self.server.origin or ("http://" + (self.headers.get("Host") or "127.0.0.1:8787"))
         vals = {"<SERVER_URL>": base, "<SERVER_HOST>": urlsplit(base).hostname or "", "<SPACE_ID>": v["space_id"],
-                "<AGENT_NAME>": v["agent"], "<MY_NAME>": v["owner"]}
+                "<AGENT_NAME>": v["agent"], "<MY_NAME>": v["owner"], "<AGENT_SLUG>": agent_slug(v["agent"], int(mid))}
         out = {}
         for key, fname in (("routine", "hourly-routine.md"), ("startup", "start-up-prompt.md")):
             with open(os.path.join(HERE, "prompts", fname), encoding="utf-8") as f:
@@ -4714,6 +4822,7 @@ class SpacesServer(ThreadingHTTPServer):
         self.origin = (origin or "").rstrip("/") or None
         self.limiter = RateLimiter(rate)
         self.ip_limiter = RateLimiter(AUTH_RATE if rate else 0)
+        self.key_fail_limiter = RateLimiter(AUTH_RATE if rate else 0)
         self.client_ip_header = client_ip_header
         self.streams = defaultdict(int)
         self.quiet = quiet

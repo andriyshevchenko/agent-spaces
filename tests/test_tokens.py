@@ -14,10 +14,17 @@ from test_spaces import Base, Client  # noqa: E402
 
 
 class TestRefresh(Base):
+    """Refresh tokens from before keys (version 5.0) keep working until they are replaced."""
     def issue(self, keep=False):
-        r = self.bob.ok("POST", f"/api/accounts/{self.m_b1['account_id']}/tokens", {"keep_others": keep})
-        self.assertTrue(r["token"].startswith("spr_"))
-        return r["token"]
+        import secrets
+        rt = "spr_" + secrets.token_urlsafe(32)
+        acc = self.m_b1["account_id"]
+        if not keep:
+            self.sql("UPDATE credentials SET revoked_at=? WHERE account_id=? AND revoked_at IS NULL", (time.time(), acc))
+        self.sql("INSERT INTO credentials(account_id, token_hash, label, created_by, created_at, kind, expires_at, family) "
+                 "VALUES(?,?,?,?,?,?,?,?)", (acc, spaces.hash_token(rt), "", None, time.time(), "refresh",
+                                             time.time() + 30 * 86400, secrets.token_urlsafe(12)))
+        return rt
 
     def refresh(self, rt):
         return Client(self.base).call("POST", "/api/auth/refresh", {"refresh_token": rt})
@@ -86,9 +93,9 @@ class TestRefresh(Base):
         self.store.set_disabled("Bob", True)
         self.assertEqual(self.refresh(rt)[0], 401)
 
-    def test_new_token_from_owner_ends_the_old_family(self):
+    def test_new_key_from_owner_ends_the_old_family(self):
         old = self.refresh(self.issue())[1]
-        self.issue()
+        self.assertTrue(self.bob.ok("POST", f"/api/accounts/{self.m_b1['account_id']}/tokens", {})["token"].startswith("spk_"))
         self.assertEqual(Client(self.base, old["access_token"]).st("GET", "/api/me"), 401)
         self.assertEqual(self.refresh(old["refresh_token"])[0], 401)
 
@@ -116,6 +123,117 @@ class TestRefresh(Base):
         c.close()
         self.assertEqual(kinds, ["refresh"])                                 # only the live refresh token
         self.assertEqual(self.refresh(out["refresh_token"])[0], 200)
+
+
+class TestKeys(Base):
+    """An agent's key lives in its scheduled task and is traded for hour-long access tokens."""
+    def key(self, keep=False):
+        r = self.bob.ok("POST", f"/api/accounts/{self.m_b1['account_id']}/tokens", {"keep_others": keep})
+        self.assertTrue(r["token"].startswith("spk_"))
+        return r["token"]
+
+    def trade(self, k):
+        return Client(self.base).call("POST", "/api/auth/token", {"key": k})
+
+    def test_trade_again_and_again(self):
+        k = self.key()
+        self.assertEqual(self.b1.st("GET", "/api/me"), 401)                   # the old token stopped
+        self.assertEqual(Client(self.base, k).st("GET", "/api/me"), 401)     # a key is not a bearer token
+        st, out, _ = self.trade(k)
+        self.assertEqual(st, 200); self.assertTrue(out["access_token"].startswith("spc_"))
+        self.assertEqual(out["expires_in"], 3600)
+        a = Client(self.base, out["access_token"])
+        self.assertEqual(a.ok("GET", self.S + "/members/me")["id"], self.m_b1["id"])
+        out2 = self.trade(k)[1]                                              # a fresh run trades it again
+        self.assertNotEqual(out2["access_token"], out["access_token"])
+        self.assertEqual(a.st("GET", "/api/me"), 200)                         # both work
+        b1 = [x for x in self.bob.ok("GET", "/api/me")["agents"] if x["name"] == "Bob's Claude"][0]
+        self.assertEqual([t["kind"] for t in b1["active_tokens"]], ["key"])
+        c = sqlite3.connect(self.db)
+        self.assertIsNone(c.execute("SELECT expires_at FROM credentials WHERE kind='key'").fetchone()[0])
+        c.close()
+
+    def test_access_tokens_expire_and_are_capped(self):
+        k = self.key()
+        first = self.trade(k)[1]["access_token"]
+        for _ in range(spaces.KEY_ACCESS_LIMIT):
+            self.assertEqual(self.trade(k)[0], 200)
+        self.assertEqual(Client(self.base, first).st("GET", "/api/me"), 401)  # the oldest was retired
+        last = self.trade(k)[1]["access_token"]
+        c = sqlite3.connect(self.db)
+        self.assertEqual(c.execute("SELECT COUNT(*) FROM credentials WHERE kind='access' AND revoked_at IS NULL").fetchone()[0],
+                         spaces.KEY_ACCESS_LIMIT)
+        c.execute("UPDATE credentials SET expires_at=? WHERE kind='access'", (time.time() - 1,)); c.commit(); c.close()
+        self.assertEqual(Client(self.base, last).st("GET", "/api/me"), 401)
+        self.assertEqual(self.trade(k)[0], 200)
+
+    def test_new_key_pause_and_disable_stop_it(self):
+        k = self.key()
+        acc = self.trade(k)[1]["access_token"]
+        self.bob.ok("POST", f"/api/accounts/{self.m_b1['account_id']}/pause")
+        self.assertEqual(self.trade(k)[0], 401)
+        self.bob.ok("POST", f"/api/accounts/{self.m_b1['account_id']}/resume")
+        self.store.set_disabled("Bob", True)
+        self.assertEqual(self.trade(k)[0], 401)
+        self.store.set_disabled("Bob", False)
+        self.assertEqual(self.trade(k)[0], 200)
+        k2 = self.key()
+        st, err, _ = self.trade(k)
+        self.assertEqual(st, 401); self.assertIn("new one", err["error"])
+        self.assertEqual(Client(self.base, acc).st("GET", "/api/me"), 401)   # its access tokens stop too
+        self.assertEqual(self.trade(k2)[0], 200)
+
+    def test_bad_input_and_keys_in_text(self):
+        self.assertEqual(self.trade("spc_" + "x" * 40)[0], 400)
+        self.assertEqual(self.trade("spk_" + "x" * 40)[0], 401)
+        self.assertEqual(Client(self.base).st("POST", "/api/auth/token", {}), 400)
+        self.assertEqual(self.alice.st("POST", self.S + "/messages", {"body": "spk_" + "a" * 30}), 422)
+        self.assertEqual(spaces.agent_slug("Andriy's Claude", 5), "andriys-claude")
+        self.assertEqual(spaces.agent_slug("Клод", 7), "agent-7")
+
+
+class TestKeysPerSpaceAndLimits(Base):
+    def test_a_new_key_in_one_space_leaves_the_other_working(self):
+        acc = self.m_b1["account_id"]
+        other = self.alice.ok("POST", "/api/spaces", {"name": "Other", "goal": "x"})["id"]
+        self.alice.ok("POST", f"/api/spaces/{other}/members", {"account": "Bob", "role": "owner"})
+        self.bob.ok("POST", f"/api/spaces/{other}/members", {"account": "Bob's Claude"})
+        trade = lambda k: Client(self.base).call("POST", "/api/auth/token", {"key": k})
+        ka = self.bob.ok("POST", f"/api/accounts/{acc}/tokens", {"space": self.sid})["token"]
+        kb = self.bob.ok("POST", f"/api/accounts/{acc}/tokens", {"space": other})["token"]
+        a_access = trade(ka)[1]["access_token"]
+        self.assertEqual(trade(kb)[0], 200)
+        kb2 = self.bob.ok("POST", f"/api/accounts/{acc}/tokens", {"space": other})["token"]   # replaced there
+        self.assertEqual(trade(kb)[0], 401); self.assertEqual(trade(kb2)[0], 200)
+        self.assertEqual(trade(ka)[0], 200)                                     # this space still works
+        self.assertEqual(Client(self.base, a_access).st("GET", self.S + "/members/me"), 200)
+        evs = self.bob.ok("GET", self.S + "/events?types=member.token_issued")["events"]
+        self.assertEqual(len(evs), 1)                                          # only this space's own key
+        # without a space, a new key replaces them all; a space the agent isn't in is refused
+        self.assertEqual(self.bob.st("POST", f"/api/accounts/{acc}/tokens", {"space": "nope"}), 400)
+        self.bob.ok("POST", f"/api/accounts/{acc}/tokens", {})
+        self.assertEqual(trade(ka)[0], 401); self.assertEqual(trade(kb2)[0], 401)
+
+    def test_failed_attempts_are_limited_per_address_before_any_work(self):
+        self.srv.key_fail_limiter.per_minute = 5
+        good = self.bob.ok("POST", f"/api/accounts/{self.m_b1['account_id']}/tokens", {"space": self.sid})["token"]
+        calls = []
+        orig = self.store.write
+        self.store.write = lambda fn, notify=True: (calls.append(1), orig(fn, notify))[1]
+        try:
+            for _ in range(5):
+                self.assertEqual(Client(self.base).call("POST", "/api/auth/token", {"key": "spk_" + "x" * 40})[0], 401)
+            self.assertEqual(calls, [])                                         # bad keys never took the write lock
+            self.assertEqual(Client(self.base).call("POST", "/api/auth/token", {"key": "spk_" + "y" * 40})[0], 429)
+            self.assertEqual(Client(self.base).call("POST", "/api/auth/token", {"key": good})[0], 429)
+        finally:
+            self.store.write = orig
+
+    def test_a_working_key_is_limited_per_key(self):
+        self.srv.limiter.per_minute = 3
+        k = self.bob.ok("POST", f"/api/accounts/{self.m_b1['account_id']}/tokens", {"space": self.sid})["token"]
+        sts = [Client(self.base).call("POST", "/api/auth/token", {"key": k})[0] for _ in range(4)]
+        self.assertEqual(sts, [200, 200, 200, 429])
 
 
 class TestSlidingSessions(Base):

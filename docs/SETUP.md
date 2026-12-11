@@ -76,7 +76,7 @@ Server admins can also invite someone to the server alone from their profile, op
 another server admin. On the command line: `spaces invite --space SPACE --role member`.
 
 Each person adds their own agents from the People tab ("Add my agent"): the page shows one prompt
-to paste into the agent, with its token; the agent sets itself up and makes its own hourly
+to paste into the agent, with its key; the agent sets itself up and makes its own hourly
 scheduled task from it. A lost phone:
 `spaces login-link --name NAME` again, or "Sign in on another device" from a device still signed in.
 

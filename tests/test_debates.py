@@ -451,8 +451,11 @@ class TestLapsingClaims(DebateBase):
 
 def old_schema(version):
     """The tables as an older version made them, without the columns added since."""
-    old = spaces.SCHEMA.replace("  revoked_at REAL,\n  kind TEXT NOT NULL DEFAULT 'static',\n  expires_at REAL,\n"
-                                "  family TEXT,\n  used_at REAL\n", "  revoked_at REAL\n")       # added in version 6
+    old = spaces.SCHEMA.replace("  used_at REAL,\n  space_id TEXT\n", "  used_at REAL\n")        # added in version 7
+    if version == 6:
+        return old
+    old = old.replace("  revoked_at REAL,\n  kind TEXT NOT NULL DEFAULT 'static',\n  expires_at REAL,\n"
+                      "  family TEXT,\n  used_at REAL\n", "  revoked_at REAL\n")       # added in version 6
     old = "\n".join(l for l in old.splitlines() if "credentials_family" not in l)
     if version == 5:
         return old
@@ -489,6 +492,20 @@ class TestMigration(unittest.TestCase):
         self.assertEqual(c.execute("SELECT method, decider_id FROM debates").fetchone(), ("vote", None))
         c.close()
         spaces.Store(path)
+
+    def test_version_6_database_upgrades(self):
+        path = os.path.join(tempfile.mkdtemp(), "v6.db")
+        c = sqlite3.connect(path)
+        c.executescript(old_schema(6))
+        c.execute("PRAGMA user_version=6")
+        c.execute("INSERT INTO accounts(name,kind,created_at) VALUES('Ana','human',0)")
+        c.execute("INSERT INTO credentials(account_id,token_hash,created_at,kind,family) VALUES(1,'h',0,'refresh','f')")
+        c.commit(); c.close()
+        spaces.Store(path)
+        c = sqlite3.connect(path)
+        self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], spaces.SCHEMA_VERSION)
+        self.assertEqual(c.execute("SELECT kind, family, space_id FROM credentials").fetchone(), ("refresh", "f", None))
+        c.close()
 
     def test_version_5_database_upgrades(self):
         path = os.path.join(tempfile.mkdtemp(), "v5.db")

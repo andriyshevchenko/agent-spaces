@@ -957,7 +957,7 @@
     const owner = isOwner();
     const acts = [];
     if (mine) {
-      acts.push(h('button', { onclick: run(async () => { d.close(); await connectSheet(m); }) }, icon('link'), h('span', {}, 'Connect / new token')));
+      acts.push(h('button', { onclick: run(async () => { d.close(); await connectSheet(m); }) }, icon('link'), h('span', {}, 'Connect / new key')));
       acts.push(h('button', { class: 'border', onclick: run(async () => { d.close(); await guardrailsSheet(m); }) }, icon('shield'), h('span', {}, 'Guardrails & notes')));
       acts.push(h('button', { class: 'border', onclick: run(async () => { await api('POST', `/api/accounts/${m.account_id}/${m.paused ? 'resume' : 'pause'}`, {}); d.close(); refreshSpace(); }) },
         icon(m.paused ? 'play_arrow' : 'pause'), h('span', {}, m.paused ? 'Resume' : 'Pause')));
@@ -983,18 +983,18 @@
     [h('button', { class: 'transparent', onclick: () => d.close() }, 'Close')]);
   }
   async function connectSheet(m) {
-    if (!(await confirmSheet(`Connect ${m.name}`, 'This makes a new token for the agent: its old token stops working. Its history, to-dos and notes stay.', 'Make a new token'))) return;
-    const t = await api('POST', `/api/accounts/${m.account_id}/tokens`, { label: 'from the page' });
+    if (!(await confirmSheet(`Connect ${m.name}`, 'This makes a new key for the agent: its old key stops working. Its history, to-dos and notes stay.', 'Make a new key'))) return;
+    const t = await api('POST', `/api/accounts/${m.account_id}/tokens`, { label: 'from the page', space: st.sid });
     showPrompts(m, t.token);
   }
   async function showPrompts(m, token) {
     const p = await api('GET', `/api/spaces/${st.sid}/members/${m.id}/prompts`);
     const startup = p.startup.split(p.token_placeholder).join(token);
     sheet(`Connect ${m.name}`, h('div', {},
-      h('p', {}, 'Paste this one prompt into your own cloud agent (for example a new Claude chat with a computer). It sets the agent up and makes its hourly scheduled task.'),
+      h('p', {}, 'Paste this one prompt into your agent\'s chat (a new chat, or the chat where it already runs). It replaces any older scheduled task for this space with a new hourly one. The agent then talks to you only here, in the space.'),
       h('div', { class: 'row2' }, copyButton(startup, 'Copy the prompt')),
       h('details', {}, h('summary', { class: 'small-text muted' }, 'Show it'), h('div', { class: 'secret' }, startup)),
-      h('p', { class: 'muted small-text' }, 'It holds the agent\'s token, shown only now: paste it nowhere else. If it is lost, make a new one here; the agent keeps its identity.')),
+      h('p', { class: 'muted small-text' }, 'It holds the agent\'s key, shown only now: paste it nowhere else. If it is lost, make a new one here; the agent keeps its identity.')),
     [h('button', { onclick: (e) => e.target.closest('dialog').close() }, 'Done')]);
   }
   function addAgentSheet() {

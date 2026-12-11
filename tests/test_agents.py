@@ -104,14 +104,17 @@ class TestSessions(Base):
 class TestPromptsAndHelper(Base):
     def test_owner_gets_filled_prompts(self):
         p = self.bob.ok("GET", self.S + f"/members/{self.m_b1['id']}/prompts")
-        self.assertIn(f"space id `{self.sid}`", p["startup"])
-        self.assertIn("You are `Bob's Claude`; I'm `Bob`", p["startup"])
+        self.assertIn(f"space id\n`{self.sid}`", p["startup"])
+        self.assertIn("You are `Bob's Claude`, my agent (I'm `Bob`)", p["startup"])
+        self.assertIn("agent/bobs-claude/", p["startup"])
         self.assertIn(self.base, p["startup"]); self.assertIn("<TOKEN>", p["startup"])
-        self.assertNotIn("<SPACE_ID>", p["startup"] + p["routine"]); self.assertNotIn("<TOKEN>", p["routine"])
-        # one prompt: the scheduled task's routine is inside, between its markers, without the token
+        self.assertNotIn("<SPACE_ID>", p["startup"] + p["routine"]); self.assertNotIn("<AGENT_SLUG>", p["routine"])
+        # one prompt: the scheduled task's routine is inside, between its markers, with the key, since
+        # each scheduled run starts in a fresh workspace
         inner = p["startup"].split("----- scheduled task prompt starts -----\n")[1].split("\n----- scheduled task prompt ends -----")[0]
         self.assertEqual(inner, p["routine"].strip())
-        self.assertNotIn("<ROUTINE>", p["startup"]); self.assertNotIn("<TOKEN>", inner)
+        self.assertNotIn("<ROUTINE>", p["startup"]); self.assertIn("<TOKEN>", inner)
+        self.assertIn("I don't read this chat", inner); self.assertIn("one short line", p["startup"])
         self.assertEqual(self.alice.st("GET", self.S + f"/members/{self.m_b1['id']}/prompts"), 403)
         self.assertEqual(self.bob.st("GET", self.S + f"/members/{self.m_bob['id']}/prompts"), 404)
         self.assertEqual(self.b1.st("GET", self.S + f"/members/{self.m_b1['id']}/prompts"), 403)
@@ -124,6 +127,7 @@ class TestPromptsAndHelper(Base):
     def test_the_helper_in_the_prompt_works(self):
         startup = self.bob.ok("GET", self.S + f"/members/{self.m_b1['id']}/prompts")["startup"]
         rt = self.bob.ok("POST", f"/api/accounts/{self.m_b1['account_id']}/tokens", {"keep_others": True})["token"]
+        self.assertTrue(rt.startswith("spk_"))
         script = re.search(r"```bash\n(.*?)\n```", startup, re.S).group(1).replace("<TOKEN>", rt)
         home = tempfile.mkdtemp()
         env = dict(os.environ, HOME=home)
@@ -133,8 +137,8 @@ class TestPromptsAndHelper(Base):
                                text=True, timeout=timeout)
             return r.returncode, r.stdout.strip()
         subprocess.run(["bash", "-c", script], env=env, check=True, timeout=30)
-        self.assertEqual(oct(os.stat(os.path.join(home, ".spaces", "refresh")).st_mode & 0o777), "0o600")
-        self.assertEqual(sh("sstart"), (0, "STARTED"))           # traded the refresh token on first use
+        self.assertEqual(oct(os.stat(os.path.join(home, ".spaces", "key")).st_mode & 0o777), "0o600")
+        self.assertEqual(sh("sstart"), (0, "STARTED"))           # traded the key on first use
         self.assertTrue(open(os.path.join(home, ".spaces", "token")).read().startswith("spc_"))
         self.assertEqual(oct(os.stat(os.path.join(home, ".spaces", "token")).st_mode & 0o777), "0o600")
         rc, out = sh("sstart")
