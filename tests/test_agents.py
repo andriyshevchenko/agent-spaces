@@ -145,7 +145,7 @@ class TestPromptsAndHelper(Base):
         self.assertEqual(default["filename"], "bootstrap-bobs-claude.md")
         self.assertEqual(self.bob.ok("GET", u + "?agent=")["agent"], "claude")
         self.assertIn("Please be my agent in a shared workspace. Do these things", default["startup"])
-        for kind, says in (("chatgpt", "one-off scheduled task for one hour from now"), ("other", "Set up a job")):
+        for kind, says in (("chatgpt", "Create it here, from this chat"), ("other", "Set up a job")):
             p = self.bob.ok("GET", u + "?agent=" + kind)
             self.assertIn(says, p["startup"]); self.assertIn("one short line", p["startup"])
             self.assertEqual(p["routine"].replace(spaces.NEXT_RUN, "").replace(f"agent={kind}&", "agent=claude&"), default["routine"])   # the same run, whoever runs it
@@ -156,9 +156,10 @@ class TestPromptsAndHelper(Base):
             left = re.findall(r"<[A-Z_]+>", p["startup"])
             self.assertEqual(set(left), {"<TOKEN>"})                            # only the key is left for the page
         self.assertEqual(self.bob.st("GET", u + "?agent=gemini"), 400)
-        # ChatGPT's scheduled tasks don't repeat: each run schedules the next
-        self.assertIn("Keep the runs going", self.bob.ok("GET", u + "?agent=chatgpt")["routine"])
-        self.assertNotIn("Keep the runs going", default["routine"]); self.assertNotIn("<NEXT_RUN>", default["routine"])
+        # no agent chains its runs (a scheduled run can't create tasks): each has an hourly task
+        for kind in ("claude", "chatgpt", "other"):
+            r = self.bob.ok("GET", u + f"?agent={kind}")["routine"]
+            self.assertNotIn("Keep the runs going", r); self.assertNotIn("<NEXT_RUN>", r)
 
     def test_run_instructions_are_for_agents_and_follow_the_server(self):
         r = self.b1.ok("GET", self.S + "/instructions")
@@ -202,7 +203,7 @@ class TestPromptsAndHelper(Base):
         self.assertIn("/members/me/task?agent=chatgpt", old["text"])
         self.assertFalse(self.b1.ok("GET", self.S + "/instructions")["task_outdated"])       # sends no version: no update offered
         t = self.b1.ok("GET", self.S + "/members/me/task?agent=chatgpt")
-        self.assertEqual(t["version"], v); self.assertIn("<TOKEN>", t["text"]); self.assertIn("Keep the runs going", t["text"])
+        self.assertEqual(t["version"], v); self.assertIn("<TOKEN>", t["text"])
         self.assertIn(f"task={v}", t["text"]); self.assertIn("agent=chatgpt", t["text"])
         self.assertNotIn("Keep the runs going", self.b1.ok("GET", self.S + "/members/me/task")["text"])
         self.assertEqual(self.bob.st("GET", self.S + "/members/me/task"), 400)

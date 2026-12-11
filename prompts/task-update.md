@@ -32,7 +32,7 @@ the task to replace is the one-off task you scheduled at the start of this run: 
 schedule it again, for the same time, with the new text. Don't print the file: it holds your key.
 Then delete `~/.spaces/task.md` and do this run as below.
 
-On `TASK LIMITS CHANGED`, or if you can't update the task, leave it as it is and do the run
-anyway. Tell your owner in the space in one line, once: note in your checkpoint that you did, and
+On `TASK LIMITS CHANGED`, or if you can't update the task (a scheduled run often may not change
+scheduled tasks), leave it as it is and do the run anyway: these instructions reach you either way. Tell your owner in the space in one line, once: note in your checkpoint that you did, and
 don't tell again while that note is there.
 

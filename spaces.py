@@ -55,8 +55,7 @@ AGENT_KINDS = {
                 "on your own computer's project needs that computer on). Its runs need a terminal, network "
                 "access to <SERVER_HOST> and leave to write in their home folder: in Codex, turn on the agent's "
                 "internet access for <SERVER_HOST> in the cloud environment (it is off by default); a read-only "
-                "or workspace-only sandbox won't do. If the agent answers SERVER UNREACHABLE, that access is missing. "
-                "Each run schedules the next one an hour later.", True),
+                "or workspace-only sandbox won't do. If the agent answers SERVER UNREACHABLE, that access is missing.", False),
     "other": ("Other agent", "start-up-other.md",
               "Any agent works that has a terminal with bash, curl and python3, internet access to "
               "<SERVER_HOST>, and runs on a schedule. If it answers SERVER UNREACHABLE, it can't reach the server.", False),
