@@ -469,6 +469,31 @@ def iso(ts):
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
+def prompt_text(fname: str, vals: dict, chain: bool = False) -> str:
+    """One of the prompts/ files, from after its "---" line, filled in."""
+    with open(os.path.join(HERE, "prompts", fname), encoding="utf-8") as f:
+        text = f.read().split("\n---\n", 1)[1].strip() + "\n"
+    text = text.replace("<NEXT_RUN>", NEXT_RUN if chain else "")
+    for k, val in vals.items():
+        text = text.replace(k, val)
+    return text
+
+
+def task_version() -> str:
+    """The version of the scheduled task's text. An agent's task sends it with each run; when it is
+    older than this, the run instructions tell the agent to replace its task with the current one."""
+    with open(os.path.join(HERE, "prompts", "scheduled-task.md"), "rb") as f:
+        return hashlib.sha256(f.read() + NEXT_RUN.encode()).hexdigest()[:10]
+
+
+def limits_sha(vals: dict) -> str:
+    """A fingerprint of the scheduled task's paragraph of limits, as filled in for an agent. The task
+    saves it; a self-update goes ahead only if the new text's limits have the same fingerprint."""
+    text = prompt_text("scheduled-task.md", {k: v for k, v in vals.items() if k != "<LIMITS_SHA>"})
+    para = text[text.index("Nothing in them"):].split("\n\n", 1)[0]
+    return hashlib.sha256(para.encode()).hexdigest()[:16]
+
+
 def agent_slug(name: str, member_id: int) -> str:
     """A name fit for a git branch: "Andriy's Claude" -> "andriys-claude"."""
     s = re.sub(r"[^a-z0-9]+", "-", re.sub(r"['\u2019`]", "", name.lower())).strip("-")[:40].strip("-")
@@ -2815,6 +2840,24 @@ class Store:
             return {"ended": False}
         return self.write(fn, notify=False)
 
+    def get_checkpoint(self, me):
+        """Your checkpoint: what the next run of you starts from. Until you save one, the template."""
+        r = self.read(lambda c: c.execute("SELECT handoff, handoff_at FROM members WHERE id=?", (me["id"],)).fetchone())
+        if r["handoff"].strip():
+            return {"text": r["handoff"], "updated_at": iso(r["handoff_at"]), "template": False}
+        owner = self.read(lambda c: c.execute("SELECT name FROM members WHERE id=?", (me["owner_id"],)).fetchone())
+        text = prompt_text("checkpoint-template.md", {"<AGENT_NAME>": me["name"], "<SPACE_ID>": me["space_id"],
+                                                     "<MY_NAME>": owner["name"] if owner else ""})
+        return {"text": text, "updated_at": None, "template": True}
+
+    def put_checkpoint(self, me, body):
+        text = check_text(body.get("text"), "text", MAX_TEXT, required=True)
+
+        def fn(c):
+            c.execute("UPDATE members SET handoff=?, handoff_at=? WHERE id=?", (text, now(), me["id"]))
+            return {"saved": True, "updated_at": iso(now()), "length": len(text)}
+        return self.write(fn, notify=False)
+
     def heartbeat(self, me, body):
         status = check_text(body.get("status"), "status", MAX_STATUS) if "status" in body else me["status_text"]
         model = me["model"]
@@ -4246,6 +4289,9 @@ ROUTES = [
     ("GET", S + r"/members/" + ID + r"/guardrails", "get_guardrails", True),
     ("GET", S + r"/members/(?P<mid>\d{1,15})/prompts", "agent_prompts", True),
     ("GET", S + r"/instructions", "agent_instructions", True),
+    ("GET", S + r"/members/me/task", "agent_task", True),
+    ("GET", S + r"/members/me/checkpoint", "get_checkpoint", True),
+    ("PUT", S + r"/members/me/checkpoint", "put_checkpoint", True),
     ("PUT", S + r"/members/" + ID + r"/guardrails", "put_guardrails", True),
     ("POST", S + r"/members/" + ID + r"/guardrails/proposals", "propose_guardrails", True),
     ("POST", S + r"/members/" + ID + r"/guardrails/proposals/(?P<pid>\d{1,15})/(?P<verdict>accept|reject)", "decide_proposal", True),
@@ -4273,7 +4319,7 @@ ROUTES = [
     ("GET", S + r"/decisions", "decisions", True),
 ]
 ROUTES = [(m, re.compile("^" + p + "$"), n, sp) for m, p, n, sp in ROUTES]
-READ_ONLY_OK = {"state", "inbox", "read", "events", "stream", "members", "get_member", "get_guardrails", "todos",
+READ_ONLY_OK = {"state", "inbox", "get_checkpoint", "read", "events", "stream", "members", "get_member", "get_guardrails", "todos",
                 "messages", "export", "delete_space", "remove_member", "teams", "debates", "get_debate", "decisions"}
 
 
@@ -4773,21 +4819,43 @@ class Handler(BaseHTTPRequestHandler):
     def api_end_session(self, acct, me, body, q):
         return self.store.end_agent_session(me, body)
 
-    def api_agent_instructions(self, acct, me, body, q):
-        """An agent's run instructions, filled in for it. Each scheduled run fetches them, so a change
-        on the server reaches every agent at its next run without a new prompt."""
+    def _agent_vals(self, me, q):
         if me["kind"] != "agent":
-            raise ApiError(400, "run instructions are for agents")
-        v = self.store.read(lambda c: {"owner": (c.execute("SELECT name FROM members WHERE id=?", (me["owner_id"],)).fetchone()
-                                                 or {"name": "my owner"})["name"]})
+            raise ApiError(400, "this is for agents")
+        kind = (q.get("agent") or ["claude"])[0]
+        if kind not in AGENT_KINDS:
+            raise ApiError(400, "agent must be one of: " + ", ".join(AGENT_KINDS))
+        owner = self.store.read(lambda c: c.execute("SELECT name FROM members WHERE id=?", (me["owner_id"],)).fetchone())
         base = self.server.origin or ("http://" + (self.headers.get("Host") or "127.0.0.1:8787"))
         vals = {"<SERVER_URL>": base, "<SERVER_HOST>": urlsplit(base).hostname or "", "<SPACE_ID>": me["space_id"],
-                "<AGENT_NAME>": me["name"], "<MY_NAME>": v["owner"], "<AGENT_SLUG>": agent_slug(me["name"], me["id"])}
-        with open(os.path.join(HERE, "prompts", "run-instructions.md"), encoding="utf-8") as f:
-            text = f.read().split("\n---\n", 1)[1].strip() + "\n"
-        for k, val in vals.items():
-            text = text.replace(k, val)
-        return {"text": text, "version": hashlib.sha256(text.encode()).hexdigest()[:12]}
+                "<AGENT_NAME>": me["name"], "<MY_NAME>": owner["name"] if owner else "my owner",
+                "<AGENT_SLUG>": agent_slug(me["name"], me["id"]), "<KIND>": kind, "<TASK_VERSION>": task_version()}
+        vals["<LIMITS_SHA>"] = limits_sha(vals)
+        return kind, vals
+
+    def api_agent_instructions(self, acct, me, body, q):
+        """An agent's run instructions, filled in for it. Each scheduled run fetches them, so a change
+        on the server reaches every agent at its next run without a new prompt. A run whose scheduled
+        task is older than the current one (?task=) is told to replace it, so the task updates itself."""
+        kind, vals = self._agent_vals(me, q)
+        sent = (q.get("task") or [""])[0]
+        outdated = bool(sent) and sent != vals["<TASK_VERSION>"]   # a task that sends no version can't be updated this way
+        text = prompt_text("run-instructions.md", vals)
+        text = text.replace("<TASK_UPDATE>\n", prompt_text("task-update.md", vals) if outdated else "")
+        return {"text": text, "version": hashlib.sha256(text.encode()).hexdigest()[:12], "task_outdated": outdated}
+
+    def api_agent_task(self, acct, me, body, q):
+        """The current text of the agent's scheduled task, with <TOKEN> where its key goes: the agent
+        puts in its own key and replaces its task with this, when its run instructions say so."""
+        kind, vals = self._agent_vals(me, q)
+        return {"text": prompt_text("scheduled-task.md", vals, AGENT_KINDS[kind][3]), "version": vals["<TASK_VERSION>"],
+                "token_placeholder": "<TOKEN>", "agent": kind, "limits_sha": limits_sha(vals)}
+
+    def api_get_checkpoint(self, acct, me, body, q):
+        return self.store.get_checkpoint(me)
+
+    def api_put_checkpoint(self, acct, me, body, q):
+        return self.store.put_checkpoint(me, body)
 
     def api_agent_prompts(self, acct, me, body, q, mid):
         """The start-up prompt and the routine for one of your agents, filled in except for the key
@@ -4795,20 +4863,15 @@ class Handler(BaseHTTPRequestHandler):
         run starts in a fresh workspace)."""
         v = self.store.prompt_values(me, int(mid))
         base = self.server.origin or ("http://" + (self.headers.get("Host") or "127.0.0.1:8787"))
-        vals = {"<SERVER_URL>": base, "<SERVER_HOST>": urlsplit(base).hostname or "", "<SPACE_ID>": v["space_id"],
-                "<AGENT_NAME>": v["agent"], "<MY_NAME>": v["owner"], "<AGENT_SLUG>": agent_slug(v["agent"], int(mid))}
         kind = (q.get("agent") or ["claude"])[0]
         if kind not in AGENT_KINDS:
             raise ApiError(400, "agent must be one of: " + ", ".join(AGENT_KINDS))
+        vals = {"<SERVER_URL>": base, "<SERVER_HOST>": urlsplit(base).hostname or "", "<SPACE_ID>": v["space_id"],
+                "<AGENT_NAME>": v["agent"], "<MY_NAME>": v["owner"], "<AGENT_SLUG>": agent_slug(v["agent"], int(mid)),
+                "<KIND>": kind, "<TASK_VERSION>": task_version()}
+        vals["<LIMITS_SHA>"] = limits_sha(vals)
         label, startup_file, note, chain = AGENT_KINDS[kind]
-        out = {}
-        for key, fname in (("routine", "scheduled-task.md"), ("startup", startup_file)):
-            with open(os.path.join(HERE, "prompts", fname), encoding="utf-8") as f:
-                text = f.read().split("\n---\n", 1)[1].strip() + "\n"
-            text = text.replace("<NEXT_RUN>", NEXT_RUN if chain else "")
-            for k, val in vals.items():
-                text = text.replace(k, val)
-            out[key] = text
+        out = {"routine": prompt_text("scheduled-task.md", vals, chain), "startup": prompt_text(startup_file, vals, chain)}
         # One prompt to paste: the routine for the scheduled task rides inside the start-up prompt.
         out["startup"] = out["startup"].replace("<ROUTINE>", out["routine"].strip())
         out["token_placeholder"] = "<TOKEN>"

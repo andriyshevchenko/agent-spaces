@@ -148,7 +148,7 @@ class TestPromptsAndHelper(Base):
         for kind, says in (("chatgpt", "one-off scheduled task for one hour from now"), ("other", "Set up a job")):
             p = self.bob.ok("GET", u + "?agent=" + kind)
             self.assertIn(says, p["startup"]); self.assertIn("one short line", p["startup"])
-            self.assertEqual(p["routine"].replace(spaces.NEXT_RUN, ""), default["routine"])   # the same run, whoever runs it
+            self.assertEqual(p["routine"].replace(spaces.NEXT_RUN, "").replace(f"agent={kind}&", "agent=claude&"), default["routine"])   # the same run, whoever runs it
             inner = p["startup"].split("----- scheduled task prompt starts -----\n")[1].split("\n----- scheduled task prompt ends -----")[0]
             self.assertEqual(inner, p["routine"].strip())
             self.assertIn("127.0.0.1", p["note"]); self.assertNotIn("<", p["note"])
@@ -173,7 +173,7 @@ class TestPromptsAndHelper(Base):
             home = tempfile.mkdtemp()
             out = subprocess.run(["bash", "-c", script], env=dict(os.environ, HOME=home), capture_output=True, text=True, timeout=30).stdout
             self.assertTrue(out.startswith("KEY PROBLEM"), out); self.assertNotIn("READY", out)
-            self.assertEqual(os.listdir(os.path.join(home, ".spaces")), ["key"])   # nothing else left behind
+            self.assertEqual(sorted(os.listdir(os.path.join(home, ".spaces"))), ["key", "limits.sha"])   # nothing else left behind
             # the instructions can't be fetched (an archived space): it says so instead of READY
             good = self.bob.ok("POST", f"/api/accounts/{self.m_b1['account_id']}/tokens", {"keep_others": True})["token"]
             self.alice.ok("PATCH", self.S, {"archived": True})
@@ -182,6 +182,31 @@ class TestPromptsAndHelper(Base):
             self.assertTrue(out.startswith("INSTRUCTIONS UNAVAILABLE (409)"), out)
             self.assertFalse(os.path.exists(os.path.join(home, ".spaces", "r.json")))
             shutil.rmtree(home)
+
+    def test_checkpoint_starts_from_the_template_and_is_kept(self):
+        c = self.b1.ok("GET", self.S + "/members/me/checkpoint")
+        self.assertTrue(c["template"]); self.assertIn("# Checkpoint: Bob's Claude in", c["text"])
+        self.assertIn("## Next run: start here", c["text"])
+        self.assertTrue(self.b1.ok("PUT", self.S + "/members/me/checkpoint", {"text": "# Checkpoint\n\n## Next run: start here\n1. PR #3"})["saved"])
+        c = self.b1.ok("GET", self.S + "/members/me/checkpoint")
+        self.assertFalse(c["template"]); self.assertIn("PR #3", c["text"])
+        self.assertIn("PR #3", self.bob.ok("GET", self.S + f"/members/{self.m_b1['id']}")["handoff"])   # the owner sees it
+        self.assertEqual(self.b1.st("PUT", self.S + "/members/me/checkpoint", {}), 400)
+
+    def test_an_outdated_task_is_told_to_update_itself(self):
+        v = spaces.task_version()
+        cur = self.b1.ok("GET", self.S + f"/instructions?agent=claude&task={v}")
+        self.assertFalse(cur["task_outdated"]); self.assertNotIn("update your scheduled task", cur["text"])
+        old = self.b1.ok("GET", self.S + "/instructions?agent=chatgpt&task=0000000000")
+        self.assertTrue(old["task_outdated"]); self.assertIn("update your scheduled task", old["text"])
+        self.assertIn("/members/me/task?agent=chatgpt", old["text"])
+        self.assertFalse(self.b1.ok("GET", self.S + "/instructions")["task_outdated"])       # sends no version: no update offered
+        t = self.b1.ok("GET", self.S + "/members/me/task?agent=chatgpt")
+        self.assertEqual(t["version"], v); self.assertIn("<TOKEN>", t["text"]); self.assertIn("Keep the runs going", t["text"])
+        self.assertIn(f"task={v}", t["text"]); self.assertIn("agent=chatgpt", t["text"])
+        self.assertNotIn("Keep the runs going", self.b1.ok("GET", self.S + "/members/me/task")["text"])
+        self.assertEqual(self.bob.st("GET", self.S + "/members/me/task"), 400)
+        self.assertEqual(self.b1.st("GET", self.S + "/members/me/task?agent=x"), 400)
 
     def test_protocol_is_served(self):
         st, body, hd = self.bob.call("GET", "/protocol.md")
@@ -200,6 +225,8 @@ class TestPromptsAndHelper(Base):
         self.assertEqual(r.stdout.strip(), "READY", r.stdout + r.stderr)
         run_md = open(os.path.join(home, ".spaces", "run.md")).read()
         self.assertIn("agent/bobs-claude/", run_md); self.assertIn("one short line", run_md)
+        self.assertNotIn("update your scheduled task", run_md)                  # its task is the current one
+        self.assertIn("sckput", run_md)
         self.assertNotIn(rt, run_md); self.assertNotIn("<", re.sub(r"<<'SH'|<last read>|<inbox cursor>|<todo-id>|<[a-z ]+>", "", run_md).split("```")[0])
         self.assertFalse(os.path.exists(os.path.join(home, ".spaces", "r.json")))
         script = re.search(r"```bash\n(.*?)\n```", run_md, re.S).group(1)   # the helper, from the instructions
@@ -219,6 +246,31 @@ class TestPromptsAndHelper(Base):
         rc, out = sh("sget /inbox | python3 -c 'import sys,json; print(json.load(sys.stdin)[\"me\"][\"name\"])'")
         self.assertEqual(out, "Bob's Claude")
         self.assertEqual(sh("spost /heartbeat '{\"status\": \"testing\"}' >/dev/null && echo ok")[1], "ok")
+        # the self-update: with the limits unchanged it writes the new task (key filled in); changed, it refuses
+        upd = self.b1.ok("GET", self.S + "/instructions?agent=claude&task=0000000000")["text"]
+        upd_script = [b for b in re.findall(r"```bash\n(.*?)\n```", upd, re.S) if "/members/me/task" in b][0]
+        r = subprocess.run(["bash", "-c", upd_script], env=env, capture_output=True, text=True, timeout=30)
+        self.assertTrue(r.stdout.startswith("TASK READY"), r.stdout + r.stderr)
+        task_md = open(os.path.join(home, ".spaces", "task.md")).read()
+        self.assertIn(rt, task_md); self.assertNotIn("<TOKEN>", task_md); self.assertNotIn(rt, r.stdout)
+        self.assertEqual(oct(os.stat(os.path.join(home, ".spaces", "task.md")).st_mode & 0o777), "0o600")
+        os.remove(os.path.join(home, ".spaces", "task.md"))
+        open(os.path.join(home, ".spaces", "limits.sha"), "w").write("something-else")
+        r = subprocess.run(["bash", "-c", upd_script], env=env, capture_output=True, text=True, timeout=30)
+        self.assertTrue(r.stdout.startswith("TASK LIMITS CHANGED"), r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(home, ".spaces", "task.md")))
+        self.assertIn("CHECKPOINT", sh("sckget")[1])
+        ck = os.path.join(home, ".spaces", "checkpoint.md")
+        self.assertIn("## Next run: start here", open(ck).read())
+        open(ck, "a").write("\n1. Finish PR \"quotes\" and $dollars `ticks`\n")
+        self.assertEqual(sh("sckput")[1], "SAVED")
+        self.assertIn('PR "quotes" and $dollars `ticks`', self.b1.ok("GET", self.S + "/members/me/checkpoint")["text"])
+        # a failed fetch never empties the local file (a later sckput would wipe the server's copy)
+        before = open(ck).read()
+        self.assertEqual(sh("S=http://127.0.0.1:1/x; sckget"), (1, "CHECKPOINT UNAVAILABLE"))
+        self.assertEqual(open(ck).read(), before)
+        open(ck, "w").write("x" * 20001)
+        rc, out = sh("sckput"); self.assertEqual(rc, 1); self.assertTrue(out.startswith("NOT SAVED:"), out)
         # the hour runs out in the middle of the work: the helper renews and carries on
         c = sqlite3.connect(self.db)
         c.execute("UPDATE credentials SET expires_at=? WHERE kind='access'", (time.time() - 1,))

@@ -1107,7 +1107,7 @@
       ...proposals.map((p) => h('div', { class: 'card2' }, h('b', {}, 'It proposes: '), md(p.body), p.note ? h('div', { class: 'muted small-text' }, p.note) : null,
         h('div', { class: 'row2' }, h('button', { class: 'tight', onclick: run(async () => { await api('POST', `/api/spaces/${st.sid}/members/${m.id}/guardrails/proposals/${p.id}/accept`, {}); d.close(); guardrailsSheet(m); }) }, 'Accept'),
           h('button', { class: 'border tight', onclick: run(async () => { await api('POST', `/api/spaces/${st.sid}/members/${m.id}/guardrails/proposals/${p.id}/reject`, {}); d.close(); guardrailsSheet(m); }) }, 'Reject')))),
-      h('div', { class: 'section-title' }, 'Its notes for its next run'),
+      h('div', { class: 'section-title' }, 'Its checkpoint: what its next run starts from'),
       full.handoff ? h('div', { class: 'card2' }, md(full.handoff), h('div', { class: 'muted small-text' }, `Written ${ago(full.handoff_at)}`)) : h('p', { class: 'muted' }, 'None yet.')),
     [h('button', { class: 'transparent', onclick: () => d.close() }, 'Cancel'), h('button', { onclick: run(async () => {
       const text = body.value.trim();
