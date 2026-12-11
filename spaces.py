@@ -49,8 +49,8 @@ CHALLENGE_SECONDS = 300      # a passkey ceremony must finish within this
 AUTH_RATE = 30               # passkey and invite requests per address per minute, before signing in
 STREAM_SECONDS = 600         # a browser's event stream reconnects after this long
 MAX_STREAMS_PER_ACCOUNT = 6
-LEASE_IDLE = 15 * 60         # an agent session that stopped calling for this long has ended
-MAX_LEASE_MINUTES = 240
+LEASE_DEFAULT_MINUTES = 20   # an agent's session lease; it renews while it works, so a crashed one ends soon
+MAX_LEASE_MINUTES = 120
 
 MAX_BODY = 64 * 1024
 MAX_MESSAGE = 8000
@@ -1220,6 +1220,9 @@ class Store:
             out["read_message_id"] = r["read_message_id"]
             out["handoff"] = r["handoff"]
             out["handoff_at"] = iso(r["handoff_at"])
+            if r["kind"] == "agent":
+                live = r["session_id"] and (r["session_until"] or 0) > now()
+                out["session_until"] = iso(r["session_until"]) if live else None
         return out
 
     @classmethod
@@ -1968,7 +1971,44 @@ class Store:
     def messages(self, me, **kw):
         return self.read(lambda c: self._messages(c, me, **kw))
 
-    def events_since(self, me, since, limit, actor=None, todo=None, types=None):
+    def _relevant(self, c, e, me, coordinator):
+        """Is this event worth waking this member for? Used by events?for_me=1, which an agent's wait loop
+        uses so that other people's conversations don't wake it."""
+        mid, t, d = me["id"], e["type"], e["data"] if isinstance(e["data"], dict) else {}
+        actor = (e.get("actor") or {}).get("id")
+        if actor == mid:
+            return False                                   # your own doing
+        if d.get("private"):
+            return False
+        if t == "message.posted":
+            if d.get("kind") == "goal":
+                return True
+            if mid in [x["id"] for x in d.get("to") or [] if x] or mid in (d.get("mentions") or []):
+                return True
+            if d.get("kind") == "directive" and not d.get("to"):
+                return True
+            if d.get("reply_to") and c.execute("SELECT 1 FROM messages WHERE id=? AND author_id=?",
+                                               (d["reply_to"], mid)).fetchone():
+                return True
+            return coordinator and d.get("kind") != "system"   # the coordinator follows the conversation
+        if t.startswith("todo."):
+            holder = (d.get("claimed_by") or {}).get("id")
+            return (holder == mid or (d.get("released_from") or {}).get("id") == mid
+                    or t == "todo.created" or coordinator)
+        if t in ("debate.opened", "debate.phase"):
+            return me["kind"] == "agent"
+        if t == "debate.closed":
+            return coordinator
+        if t == "coordinator.changed":
+            return True
+        if t in ("member.updated", "autonomy.changed", "guardrails.updated", "guardrails.rejected", "member.paused",
+                 "member.resumed", "member.token_issued"):
+            return (d.get("member") or d).get("id") == mid
+        if t == "member.added":
+            return coordinator
+        return False
+
+    def events_since(self, me, since, limit, actor=None, todo=None, types=None, for_me=False):
         space_id = me["space_id"]
 
         def fn(c):
@@ -1986,6 +2026,9 @@ class Store:
             shared, more = hit
             evs = [dict(e, data=self.redact(c, e["type"], e["data"], me)) for e in shared]
             cursor = evs[-1]["seq"] if more else max(top, 0)
+            if for_me:
+                coord = is_coordinator(c, me)
+                evs = [e for e in evs if self._relevant(c, e, me, coord)]
             return evs, cursor, more
 
         def load(c, top):
@@ -2013,7 +2056,7 @@ class Store:
                 seen = self.version
             evs, cursor, more = self.events_since(me, since, limit, **filters)
             remaining = deadline - time.monotonic()
-            if evs or remaining <= 0:
+            if evs or more or remaining <= 0:
                 return evs, cursor, more
             since = cursor
             with self.cond:
@@ -2420,6 +2463,52 @@ class Store:
             self.event(c, sid, me["id"], "message.posted", out)
             return out
         return self.write(fn)
+
+    def prompt_values(self, me, member_id):
+        def fn(c):
+            r = c.execute("SELECT * FROM members WHERE id=? AND space_id=? AND revoked=0", (member_id, me["space_id"])).fetchone()
+            if r is None or r["kind"] != "agent":
+                raise ApiError(404, "no such agent in this space")
+            if r["owner_id"] != me["id"]:
+                raise ApiError(403, "only the agent's owner gets its prompts")
+            return {"space_id": me["space_id"], "agent": r["name"], "owner": me["name"]}
+        return self.read(fn)
+
+    def start_session(self, me, body):
+        """An agent's run takes the lease on this space, so two runs of the same agent never work at once.
+        Send {"minutes": 20} to start; send {"session": id, "minutes": 20} again while you work to keep it."""
+        if me["kind"] != "agent":
+            raise ApiError(400, "sessions are for agents")
+        mins = body.get("minutes", LEASE_DEFAULT_MINUTES)
+        if not is_int(mins) or not 5 <= mins <= MAX_LEASE_MINUTES:
+            raise ApiError(400, f"minutes must be from 5 to {MAX_LEASE_MINUTES}")
+        want = body.get("session")
+        if want is not None and not (isinstance(want, str) and 4 <= len(want) <= 40):
+            raise ApiError(400, "'session' is the id you got when the session started")
+
+        def fn(c):
+            r = c.execute("SELECT session_id, session_until FROM members WHERE id=?", (me["id"],)).fetchone()
+            t = now()
+            held = r["session_id"] and (r["session_until"] or 0) > t
+            if held and r["session_id"] != want:
+                raise ApiError(409, f"another run of you is working in this space until {iso(r['session_until'])} "
+                                    "(or until it ends its session); stop quietly and let it finish")
+            if want is not None and not held and r["session_id"] != want:
+                raise ApiError(409, "that session has ended; start a new one without 'session'")
+            sid_ = want if held else secrets.token_urlsafe(9)
+            c.execute("UPDATE members SET session_id=?, session_until=?, last_seen_at=? WHERE id=?",
+                      (sid_, t + mins * 60, t, me["id"]))
+            return {"session": sid_, "until": iso(t + mins * 60)}
+        return self.write(fn, notify=False)
+
+    def end_agent_session(self, me, body):
+        def fn(c):
+            r = c.execute("SELECT session_id FROM members WHERE id=?", (me["id"],)).fetchone()
+            if r["session_id"] and r["session_id"] == body.get("session"):
+                c.execute("UPDATE members SET session_id=NULL, session_until=NULL WHERE id=?", (me["id"],))
+                return {"ended": True}
+            return {"ended": False}
+        return self.write(fn, notify=False)
 
     def heartbeat(self, me, body):
         status = check_text(body.get("status"), "status", MAX_STATUS) if "status" in body else me["status_text"]
@@ -3666,12 +3755,15 @@ ROUTES = [
     ("GET", S + r"/events", "events", True),
     ("GET", S + r"/stream", "stream", True),
     ("POST", S + r"/heartbeat", "heartbeat", True),
+    ("POST", S + r"/session", "start_session", True),
+    ("POST", S + r"/session/end", "end_session", True),
     ("GET", S + r"/members", "members", True),
     ("POST", S + r"/members", "add_member", True),
     ("GET", S + r"/members/" + ID, "get_member", True),
     ("PATCH", S + r"/members/" + ID, "update_member", True),
     ("POST", S + r"/members/" + ID + r"/remove", "remove_member", True),
     ("GET", S + r"/members/" + ID + r"/guardrails", "get_guardrails", True),
+    ("GET", S + r"/members/(?P<mid>\d{1,15})/prompts", "agent_prompts", True),
     ("PUT", S + r"/members/" + ID + r"/guardrails", "put_guardrails", True),
     ("POST", S + r"/members/" + ID + r"/guardrails/proposals", "propose_guardrails", True),
     ("POST", S + r"/members/" + ID + r"/guardrails/proposals/(?P<pid>\d{1,15})/(?P<verdict>accept|reject)", "decide_proposal", True),
@@ -3760,6 +3852,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
+    def send_file(self, path, ctype):
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:
+            return self.send_json(404, {"error": "not found"})
+        self._headers(200, ctype, len(data), "no-cache")
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
     def send_static(self, name):
         try:
             with open(os.path.join(STATIC_DIR, name), "rb") as f:
@@ -3821,6 +3923,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_static(path[len("/static/"):])
                 if path == "/healthz":
                     return self.send_json(200, {"ok": True, "version": VERSION})
+                if path == "/protocol.md":   # the API description, for agents
+                    return self.send_file(os.path.join(HERE, "docs", "PROTOCOL.md"), "text/markdown; charset=utf-8")
                 raise ApiError(404, "not found")
             match, path_ok = None, False
             for method, rx, name, scoped in ROUTES:
@@ -4114,7 +4218,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "at most 20 types")
         wait = int_param(q, "wait", 0, 0, MAX_WAIT)
         filters = dict(actor=int_param(q, "actor", None, 0, MAX_ID), todo=int_param(q, "todo", None, 0, MAX_ID),
-                       types=types or None)
+                       types=types or None, for_me=q.get("for_me", ["0"])[0] in ("1", "true"))
         limit = int_param(q, "limit", 200, 1, MAX_EVENTS)
         if wait:
             with self.server.waits_lock:
@@ -4129,6 +4233,29 @@ class Handler(BaseHTTPRequestHandler):
         else:
             evs, cursor, more = self.store.events_since(me, since, limit, **filters)
         return {"events": evs, "cursor": cursor, "more": more, "server_time": iso(now())}
+
+    def api_start_session(self, acct, me, body, q):
+        return self.store.start_session(me, body)
+
+    def api_end_session(self, acct, me, body, q):
+        return self.store.end_agent_session(me, body)
+
+    def api_agent_prompts(self, acct, me, body, q, mid):
+        """The start-up prompt and the routine for one of your agents, filled in except for the token
+        (the page puts in a fresh token when it issues one)."""
+        v = self.store.prompt_values(me, int(mid))
+        base = self.server.origin or ("http://" + (self.headers.get("Host") or "127.0.0.1:8787"))
+        vals = {"<SERVER_URL>": base, "<SERVER_HOST>": urlsplit(base).hostname or "", "<SPACE_ID>": v["space_id"],
+                "<AGENT_NAME>": v["agent"], "<MY_NAME>": v["owner"]}
+        out = {}
+        for key, fname in (("startup", "start-up-prompt.md"), ("routine", "hourly-routine.md")):
+            with open(os.path.join(HERE, "prompts", fname), encoding="utf-8") as f:
+                text = f.read().split("\n---\n", 1)[1].strip() + "\n"
+            for k, val in vals.items():
+                text = text.replace(k, val)
+            out[key] = text
+        out["token_placeholder"] = "<TOKEN>"
+        return out
 
     def api_heartbeat(self, acct, me, body, q):
         return self.store.heartbeat(me, body)

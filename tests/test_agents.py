@@ -1,0 +1,154 @@
+"""Version 5 for cloud agents: waking only for what concerns you, and one run at a time."""
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+from test_spaces import Base  # noqa: E402
+
+
+class TestForMe(Base):
+    def cursor(self, who):
+        return who.ok("GET", self.S + "/events?tail=1")["cursor"]
+
+    def mine(self, who, since):
+        return [(e["type"], (e["data"].get("body") or e["data"].get("title") or "")) for e in
+                who.ok("GET", self.S + f"/events?since={since}&for_me=1")["events"]]
+
+    def test_only_what_concerns_the_agent(self):
+        c = self.cursor(self.b1)
+        self.bob.ok("POST", self.S + "/messages", {"body": "chatting with Alice"})
+        self.a1.ok("POST", self.S + "/messages", {"body": "me too"})
+        self.b1.ok("POST", self.S + "/messages", {"body": "my own words"})
+        self.b1.ok("POST", self.S + "/heartbeat", {"status": "busy"})
+        self.alice.ok("PATCH", self.S, {"name": "Renamed"})
+        self.assertEqual(self.mine(self.b1, c), [])
+        m = self.b1.ok("POST", self.S + "/messages", {"body": "question?"})
+        self.alice.ok("POST", self.S + "/messages", {"body": "answer", "reply_to": m["id"]})       # reply to me
+        self.alice.ok("POST", self.S + "/messages", {"body": "@Bob's Claude look"})                # mention
+        self.alice.ok("POST", self.S + "/messages", {"body": "just you", "to": [self.m_b1["id"]]})  # to me
+        self.alice.ok("POST", self.S + "/messages", {"body": "just Helper", "to": [self.m_helper["id"]]})
+        self.alice.ok("POST", self.S + "/messages", {"body": "all agents", "kind": "directive"})
+        self.alice.ok("PATCH", self.S, {"goal": "new goal"})
+        t = self.alice.ok("POST", self.S + "/todos", {"title": "new work"})
+        self.alice.ok("PATCH", self.S + f"/todos/{t['id']}", {"claimed_by": self.m_b1["id"]})
+        got = self.mine(self.b1, c)
+        self.assertEqual([b for _, b in got], ["answer", "@Bob's Claude look", "just you", "all agents", "new goal",
+                                               "new work", "new work"])
+
+    def test_the_coordinator_follows_the_conversation(self):
+        self.alice.ok("PATCH", self.S, {"coordinator_id": self.m_a1["id"]})
+        c = self.cursor(self.a1)
+        self.bob.ok("POST", self.S + "/messages", {"body": "chatting"})
+        t = self.bob.ok("POST", self.S + "/todos", {"title": "x"})
+        self.b1.ok("POST", self.S + f"/todos/{t['id']}/claim")
+        types = [t for t, _ in self.mine(self.a1, c)]
+        self.assertEqual(types, ["message.posted", "todo.created", "todo.claimed"])
+
+    def test_wait_wakes_only_for_relevant_news(self):
+        c = self.cursor(self.b1)
+        out = {}
+
+        def wait():
+            t0 = time.monotonic()
+            out["r"] = self.b1.ok("GET", self.S + f"/events?since={c}&for_me=1&wait=10")
+            out["t"] = time.monotonic() - t0
+        th = threading.Thread(target=wait); th.start()
+        time.sleep(0.5)
+        self.bob.ok("POST", self.S + "/messages", {"body": "not for you"})
+        time.sleep(0.5)
+        self.assertTrue(th.is_alive())                 # still waiting
+        self.alice.ok("POST", self.S + "/messages", {"body": "@Bob's Claude now"})
+        th.join(5)
+        self.assertFalse(th.is_alive())
+        self.assertLess(out["t"], 5)
+        self.assertEqual([e["data"]["body"] for e in out["r"]["events"]], ["@Bob's Claude now"])
+
+
+class TestSessions(Base):
+    def test_one_run_at_a_time(self):
+        s1 = self.b1.ok("POST", self.S + "/session", {"minutes": 20})
+        self.assertEqual(self.b1.st("POST", self.S + "/session", {}), 409)              # a second run stops
+        again = self.b1.ok("POST", self.S + "/session", {"session": s1["session"], "minutes": 30})
+        self.assertEqual(again["session"], s1["session"])                               # the first one renews
+        self.assertIsNotNone(self.bob.ok("GET", self.S + f"/members/{self.m_b1['id']}")["session_until"])
+        self.assertFalse(self.b1.ok("POST", self.S + "/session/end", {"session": "wrong-id"})["ended"])
+        self.assertTrue(self.b1.ok("POST", self.S + "/session/end", {"session": s1["session"]})["ended"])
+        s2 = self.b1.ok("POST", self.S + "/session", {})                                 # free again
+        self.assertNotEqual(s2["session"], s1["session"])
+        self.assertEqual(self.b1.st("POST", self.S + "/session", {"session": s1["session"]}), 409)   # the old one is over
+
+    def test_a_crashed_run_frees_the_lease_when_it_runs_out(self):
+        self.b1.ok("POST", self.S + "/session", {"minutes": 5})
+        c = sqlite3.connect(self.db)
+        c.execute("UPDATE members SET session_until=? WHERE id=?", (time.time() - 1, self.m_b1["id"]))
+        c.commit(); c.close()
+        self.b1.ok("POST", self.S + "/session", {})
+        self.assertIsNone(self.helper.ok("GET", self.S + "/members/me").get("session_until"))   # per agent
+
+    def test_checks(self):
+        self.assertEqual(self.b1.st("POST", self.S + "/session", {"minutes": 1}), 400)
+        self.assertEqual(self.b1.st("POST", self.S + "/session", {"minutes": 500}), 400)
+        self.assertEqual(self.bob.st("POST", self.S + "/session", {}), 400)             # people don't need it
+
+
+class TestPromptsAndHelper(Base):
+    def test_owner_gets_filled_prompts(self):
+        p = self.bob.ok("GET", self.S + f"/members/{self.m_b1['id']}/prompts")
+        self.assertIn(f"space id `{self.sid}`", p["startup"])
+        self.assertIn("You are `Bob's Claude`; I'm `Bob`", p["startup"])
+        self.assertIn(self.base, p["startup"]); self.assertIn("<TOKEN>", p["startup"])
+        self.assertNotIn("<SPACE_ID>", p["startup"] + p["routine"]); self.assertNotIn("<TOKEN>", p["routine"])
+        self.assertEqual(self.alice.st("GET", self.S + f"/members/{self.m_b1['id']}/prompts"), 403)
+        self.assertEqual(self.bob.st("GET", self.S + f"/members/{self.m_bob['id']}/prompts"), 404)
+        self.assertEqual(self.b1.st("GET", self.S + f"/members/{self.m_b1['id']}/prompts"), 403)
+
+    def test_protocol_is_served(self):
+        st, body, hd = self.bob.call("GET", "/protocol.md")
+        self.assertEqual(st, 200); self.assertIn("text/markdown", hd["Content-Type"])
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("curl"), "needs bash and curl")
+    def test_the_helper_in_the_prompt_works(self):
+        startup = self.bob.ok("GET", self.S + f"/members/{self.m_b1['id']}/prompts")["startup"]
+        script = re.search(r"```bash\n(.*?)\n```", startup, re.S).group(1).replace("<TOKEN>", self.b1.token)
+        home = tempfile.mkdtemp()
+        env = dict(os.environ, HOME=home)
+
+        def sh(cmd, timeout=30):
+            r = subprocess.run(["bash", "-c", ". ~/.spaces/space.sh; " + cmd], env=env, capture_output=True,
+                               text=True, timeout=timeout)
+            return r.returncode, r.stdout.strip()
+        subprocess.run(["bash", "-c", script], env=env, check=True, timeout=30)
+        self.assertEqual(oct(os.stat(os.path.join(home, ".spaces", "token")).st_mode & 0o777), "0o600")
+        self.assertEqual(sh("sstart"), (0, "STARTED"))
+        rc, out = sh("sstart")
+        self.assertEqual(rc, 1); self.assertTrue(out.startswith("BUSY"))
+        rc, out = sh("sget /inbox | python3 -c 'import sys,json; print(json.load(sys.stdin)[\"me\"][\"name\"])'")
+        self.assertEqual(out, "Bob's Claude")
+        self.assertEqual(sh("spost /heartbeat '{\"status\": \"testing\"}' >/dev/null && echo ok")[1], "ok")
+        self.assertEqual(sh("swait 2", timeout=60), (2, "QUIET"))
+        threading.Timer(1.0, lambda: self.alice.ok("POST", self.S + "/messages", {"body": "@Bob's Claude ping"})).start()
+        self.assertEqual(sh("swait 30", timeout=60), (0, "NEWS"))
+        sh("send")
+        self.assertEqual(sh("sstart"), (0, "STARTED"))
+        # this run's lease runs out and another run takes over: the old one is told to stop
+        c = sqlite3.connect(self.db)
+        c.execute("UPDATE members SET session_until=? WHERE id=?", (time.time() - 1, self.m_b1["id"]))
+        c.commit(); c.close()
+        self.b1.ok("POST", self.S + "/session", {})
+        rc, out = sh("swait 5", timeout=60)
+        self.assertEqual(rc, 3); self.assertTrue(out.startswith("ENDED"))
+        shutil.rmtree(home)
+
+
+if __name__ == "__main__":
+    unittest.main()
