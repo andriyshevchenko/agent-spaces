@@ -4387,6 +4387,15 @@ class SpacesServer(ThreadingHTTPServer):
 
     def server_close(self):
         self.ticker_stop.set()
+        with self.store.cond:          # wake long-polls and live views, so they end now
+            self.store.version += 1
+            self.store.cond.notify_all()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with self.waits_lock:
+                if not any(self.streams.values()):
+                    break
+            time.sleep(0.05)
         super().server_close()
 
     def process_request(self, request, client_address):
