@@ -451,7 +451,10 @@ class TestLapsingClaims(DebateBase):
 
 def old_schema(version):
     """The tables as an older version made them, without the columns added since."""
-    old = spaces.SCHEMA.replace("  mode TEXT NOT NULL DEFAULT 'council',\n", "")
+    old = spaces.SCHEMA.replace("  session_id TEXT,\n  session_until REAL,\n", "")   # added in version 5
+    if version == 4:
+        return old
+    old = old.replace("  mode TEXT NOT NULL DEFAULT 'council',\n", "")
     for col in ("  method TEXT NOT NULL DEFAULT 'vote',\n", "  decider_id INTEGER REFERENCES members(id),\n",
                 "  deciders TEXT NOT NULL DEFAULT '[]',\n", "  final_decider_id INTEGER REFERENCES members(id),\n"):
         old = old.replace(col, "")
@@ -476,9 +479,25 @@ class TestMigration(unittest.TestCase):
         c.commit(); c.close()
         store = spaces.Store(path)
         c = sqlite3.connect(path)
-        self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 4)
+        self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], spaces.SCHEMA_VERSION)
         self.assertEqual(c.execute("SELECT mode FROM spaces").fetchone()[0], "council")    # old spaces vote, as before
         self.assertEqual(c.execute("SELECT method, decider_id FROM debates").fetchone(), ("vote", None))
+        c.close()
+        spaces.Store(path)
+
+    def test_version_4_database_upgrades(self):
+        path = os.path.join(tempfile.mkdtemp(), "v4.db")
+        c = sqlite3.connect(path)
+        c.executescript(old_schema(4))
+        c.execute("PRAGMA user_version=4")
+        c.execute("INSERT INTO spaces(id,name,created_at,updated_at) VALUES('s','S',0,0)")
+        c.commit(); c.close()
+        spaces.Store(path)
+        c = sqlite3.connect(path)
+        self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], spaces.SCHEMA_VERSION)
+        cols = [r[1] for r in c.execute("PRAGMA table_info(members)")]
+        self.assertIn("session_id", cols); self.assertIn("session_until", cols)
+        self.assertTrue(c.execute("SELECT 1 FROM sqlite_master WHERE name='passkeys'").fetchone())
         c.close()
         spaces.Store(path)
 
@@ -494,7 +513,7 @@ class TestMigration(unittest.TestCase):
         c.commit(); c.close()
         store = spaces.Store(path)
         c = sqlite3.connect(path)
-        self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 4)
+        self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], spaces.SCHEMA_VERSION)
         self.assertEqual(c.execute("SELECT mode FROM spaces").fetchone()[0], "council")
         self.assertIn("team_id", [r[1] for r in c.execute("PRAGMA table_info(members)")])
         self.assertIn("debate_id", [r[1] for r in c.execute("PRAGMA table_info(messages)")])
