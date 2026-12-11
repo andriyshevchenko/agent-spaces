@@ -108,6 +108,10 @@ class TestPromptsAndHelper(Base):
         self.assertIn("You are `Bob's Claude`; I'm `Bob`", p["startup"])
         self.assertIn(self.base, p["startup"]); self.assertIn("<TOKEN>", p["startup"])
         self.assertNotIn("<SPACE_ID>", p["startup"] + p["routine"]); self.assertNotIn("<TOKEN>", p["routine"])
+        # one prompt: the scheduled task's routine is inside, between its markers, without the token
+        inner = p["startup"].split("----- scheduled task prompt starts -----\n")[1].split("\n----- scheduled task prompt ends -----")[0]
+        self.assertEqual(inner, p["routine"].strip())
+        self.assertNotIn("<ROUTINE>", p["startup"]); self.assertNotIn("<TOKEN>", inner)
         self.assertEqual(self.alice.st("GET", self.S + f"/members/{self.m_b1['id']}/prompts"), 403)
         self.assertEqual(self.bob.st("GET", self.S + f"/members/{self.m_bob['id']}/prompts"), 404)
         self.assertEqual(self.b1.st("GET", self.S + f"/members/{self.m_b1['id']}/prompts"), 403)

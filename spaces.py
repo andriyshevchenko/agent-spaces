@@ -4256,12 +4256,14 @@ class Handler(BaseHTTPRequestHandler):
         vals = {"<SERVER_URL>": base, "<SERVER_HOST>": urlsplit(base).hostname or "", "<SPACE_ID>": v["space_id"],
                 "<AGENT_NAME>": v["agent"], "<MY_NAME>": v["owner"]}
         out = {}
-        for key, fname in (("startup", "start-up-prompt.md"), ("routine", "hourly-routine.md")):
+        for key, fname in (("routine", "hourly-routine.md"), ("startup", "start-up-prompt.md")):
             with open(os.path.join(HERE, "prompts", fname), encoding="utf-8") as f:
                 text = f.read().split("\n---\n", 1)[1].strip() + "\n"
             for k, val in vals.items():
                 text = text.replace(k, val)
             out[key] = text
+        # One prompt to paste: the routine for the scheduled task rides inside the start-up prompt.
+        out["startup"] = out["startup"].replace("<ROUTINE>", out["routine"].strip())
         out["token_placeholder"] = "<TOKEN>"
         return out
 

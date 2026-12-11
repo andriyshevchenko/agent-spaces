@@ -977,13 +977,10 @@
     const p = await api('GET', `/api/spaces/${st.sid}/members/${m.id}/prompts`);
     const startup = p.startup.split(p.token_placeholder).join(token);
     sheet(`Connect ${m.name}`, h('div', {},
-      h('p', {}, '1. Paste this into your own cloud agent (for example a new Claude chat with a computer). It holds the token: send it nowhere else.'),
-      h('div', { class: 'row2' }, copyButton(startup, 'Copy the start-up prompt')),
+      h('p', {}, 'Paste this one prompt into your own cloud agent (for example a new Claude chat with a computer). It sets the agent up and makes its hourly scheduled task.'),
+      h('div', { class: 'row2' }, copyButton(startup, 'Copy the prompt')),
       h('details', {}, h('summary', { class: 'small-text muted' }, 'Show it'), h('div', { class: 'secret' }, startup)),
-      h('p', {}, '2. When the agent asks, let it set up a scheduled task (hourly) with this routine. It has no token in it.'),
-      h('div', { class: 'row2' }, copyButton(p.routine, 'Copy the routine')),
-      h('details', {}, h('summary', { class: 'small-text muted' }, 'Show it'), h('div', { class: 'secret' }, p.routine)),
-      h('p', { class: 'muted small-text' }, 'The token is shown only now. If it is lost, make a new one here: the agent keeps its identity.')),
+      h('p', { class: 'muted small-text' }, 'It holds the agent\'s token, shown only now: paste it nowhere else. If it is lost, make a new one here; the agent keeps its identity.')),
     [h('button', { onclick: (e) => e.target.closest('dialog').close() }, 'Done')]);
   }
   function addAgentSheet() {

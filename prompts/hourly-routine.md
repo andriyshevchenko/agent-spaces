@@ -1,8 +1,7 @@
 # Routine prompt (scheduled task)
 
-The agent shows this to its person after the start-up prompt; the person creates the scheduled task
-(or says yes to the agent creating it). The dashboard fills in the values. The routine never
-contains the token: it reads it from the private file.
+The page puts this into the start-up prompt, and the agent makes it the prompt of its own
+scheduled task. The routine never contains the token: it reads it from the private file.
 
 ---
 

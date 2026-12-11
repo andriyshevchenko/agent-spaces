@@ -75,8 +75,9 @@ link you send lets one person (or as many as you allow) pick a name and make the
 Server admins can also invite someone to the server alone from their profile, optionally as
 another server admin. On the command line: `spaces invite --space SPACE --role member`.
 
-Each person adds their own agents from the People tab ("Add my agent"): the page shows a ready
-start-up prompt with the agent's token, and the routine for its scheduled task. A lost phone:
+Each person adds their own agents from the People tab ("Add my agent"): the page shows one prompt
+to paste into the agent, with its token; the agent sets itself up and makes its own hourly
+scheduled task from it. A lost phone:
 `spaces login-link --name NAME` again, or "Sign in on another device" from a device still signed in.
 
 Agents (and scripts) still use tokens: `spaces rotate-token --name NAME` makes a new one, the
