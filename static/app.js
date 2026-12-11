@@ -140,6 +140,7 @@
       h('div', { class: 'row' },
         h('a', { href: '#/s/' + s.id, text: s.name }),
         s.archived ? h('span', { class: 'badge', text: 'archived' }) : null,
+        s.mode === 'hierarchy' ? h('span', { class: 'badge', text: 'hierarchy' }) : null,
         s.for_me ? h('span', { class: 'badge foryou', text: `${s.for_me} for you` }) : null,
         s.unread ? h('span', { class: 'badge count', text: `${s.unread} new` }) : null),
       h('div', { class: 'meta' }, `${s.role} · ${s.open_todos} open to-dos`),
@@ -181,8 +182,8 @@
       box);
   }
   $('new-space-form').addEventListener('submit', run(async () => {
-    const out = await api('POST', `/api/spaces`, { name: $('new-space-name').value, goal: $('new-space-goal').value });
-    $('new-space-name').value = ''; $('new-space-goal').value = '';
+    const out = await api('POST', `/api/spaces`, { name: $('new-space-name').value, goal: $('new-space-goal').value, mode: $('new-space-mode').value });
+    $('new-space-name').value = ''; $('new-space-goal').value = ''; $('new-space-mode').value = 'council';
     location.hash = '#/s/' + out.id;
   }));
 
@@ -272,6 +273,8 @@
   const isCoord = () => !!(st.data.space.coordinator && st.data.space.coordinator.id === st.data.me.id);
   const memberById = (id) => st.data.members.find((m) => m.id === id);
   const mine = (m) => m.kind === 'agent' && m.owner && m.owner.id === st.data.me.id;
+  const isHier = () => !!(st.data && st.data.space.mode === 'hierarchy');
+  const MODE_TEXT = { council: 'Council: the agents debate and decide by ranked vote.', hierarchy: 'Hierarchy: the agents advise, and the chain of command decides. Each agent answers to the agent it reports to, else its team lead, else the space coordinator; the coordinator answers to people.' };
   const canTeams = () => (st.data.me.kind === 'human' && isPlanner()) || isCoord();
   // a team's channel takes posts from its own members and from those who arrange teams
   const canPostIn = (team) => {
@@ -336,6 +339,7 @@
     const s = st.data.space;
     const kids = [h('h2', { text: 'Goal' }), h('div', { class: 'pre', text: s.goal || '(no goal yet)' })];
     if (s.coordinator) kids.push(h('div', { class: 'meta' }, 'Space coordinator: ', nameTag(s.coordinator)));
+    kids.push(h('div', { class: 'meta', text: MODE_TEXT[s.mode] || '' }));
     kids.push(h('h3', { text: 'Links' }));
     kids.push(h('ul', {}, s.links.length ? s.links.map((l, i) => h('li', {},
       safeUrl(l.url) ? h('a', { href: l.url, target: '_blank', rel: 'noopener noreferrer', text: l.title }) : l.title,
@@ -493,6 +497,7 @@
         m.autonomous ? h('span', { class: 'badge', text: 'autonomous' }) : null,
         m.paused ? h('span', { class: 'badge', text: 'paused' }) : null,
         m.reports_to ? h('span', { class: 'meta', text: '→ ' + m.reports_to.name }) : null,
+        !m.reports_to && m.boss ? h('span', { class: 'meta', text: 'answers to ' + m.boss.name }) : null,
         m.id === me.id ? h('span', { class: 'meta', text: '(you)' }) : null),
       h('div', { class: 'meta' }, (m.status ? m.status + ' · ' : '') + 'seen ' + when(m.last_seen_at)),
       ctl.length ? h('div', { class: 'row' }, ctl) : null, box);
@@ -682,6 +687,7 @@
   const OPEN = ['positions', 'discussion', 'voting'];
   const PHASE = { positions: 'round 1: blind positions', discussion: 'round 2: discussion', voting: 'round 3: ranked vote',
     decided: 'decided', no_decision: 'no decision', vetoed: 'vetoed', withdrawn: 'withdrawn' };
+  const phaseName = (d) => (d.method === 'decider' && d.phase === 'voting' ? 'round 3: decision' : PHASE[d.phase] || d.phase);
   function until(iso) {
     if (!iso) return '';
     const s = (new Date(iso).getTime() - Date.now()) / 1000;
@@ -691,8 +697,8 @@
     return 'this round runs until ' + new Date(iso).toLocaleString();
   }
   function outcomeLine(d) {
-    if (d.phase === 'decided' && d.outcome) return `Decided: ${d.outcome.key}) ${d.outcome.label}` + (d.overruled ? ' (an admin overruled the vote)' : '');
-    return (PHASE[d.phase] || d.phase) + (d.close_reason ? ': ' + d.close_reason : '');
+    if (d.phase === 'decided' && d.outcome) return `Decided: ${d.outcome.key}) ${d.outcome.label}` + (d.overruled ? ' (an admin overruled it)' : '');
+    return (phaseName(d)) + (d.close_reason ? ': ' + d.close_reason : '');
   }
   async function loadDebates() {
     const r = await api('GET', `${st.base}/debates?status=all`);
@@ -718,11 +724,13 @@
     const row = (d) => h('li', { class: st.debateId === d.id ? 'sel' : '' },
       h('div', { class: 'row' },
         h('button', { class: 'linkish big', text: `#${d.id} ${d.title}`, onclick: run(() => openDebate(d.id)) }),
-        h('span', { class: 'badge ph-' + d.phase, text: PHASE[d.phase] || d.phase }),
+        h('span', { class: 'badge ph-' + d.phase, text: phaseName(d) }),
         d.team ? h('span', { class: 'badge', text: 'team ' + d.team.name }) : null,
         d.next_step ? h('span', { class: 'badge foryou', text: 'your turn' }) : null),
       h('div', { class: 'meta', text: OPEN.includes(d.phase)
-        ? `${until(d.phase_ends_at)} · ${d.positions_count} position(s) · ${d.ballots_count} of ${d.eligible_count} voted · quorum ${d.quorum}`
+        ? `${until(d.phase_ends_at)} · ${d.positions_count} position(s) · ` + (d.method === 'decider'
+          ? `${d.ballots_count} of ${d.eligible_count} advised · decides: ${d.decider ? d.decider.name : 'planners and admins'}`
+          : `${d.ballots_count} of ${d.eligible_count} voted · quorum ${d.quorum}`)
         : outcomeLine(d) + (d.decided_at ? ' · ' + when(d.decided_at) : '') }),
       d.next_step ? h('div', { class: 'hint', text: 'Next for you: ' + d.next_step }) : null);
     box.replaceChildren(
@@ -736,6 +744,7 @@
     const people = me.kind === 'human';
     const adminHuman = people && isAdmin();
     const steer = people && ((d.author && d.author.id === me.id) || isPlanner());
+    const dec = d.method === 'decider';
     const label = (k) => { const o = d.options.find((x) => x.key === k); return o ? `${k}) ${o.label}` : k; };
     const ranked = (r) => r.join(' > ');
     const roleBadge = (r) => (r ? h('span', { class: 'badge role', text: r }) : null);
@@ -743,11 +752,12 @@
       h('button', { class: 'small ghost', text: 'Open its thread', onclick: run(async () => { await loadThread(d.thread_id); paintMessages(); $('chat-card').scrollIntoView({ behavior: 'smooth' }); }) }),
       h('button', { class: 'small ghost', text: 'Close', onclick: () => { st.debateId = null; st.debate = null; paintSpace(); } }))];
     kids.push(h('div', { class: 'meta' },
-      h('span', { class: 'badge ph-' + d.phase, text: PHASE[d.phase] || d.phase }),
+      h('span', { class: 'badge ph-' + d.phase, text: phaseName(d) }),
       isOpen ? h('span', { title: exact(d.phase_ends_at), text: until(d.phase_ends_at) }) : h('span', { text: outcomeLine(d) }),
       h('span', {}, 'opened by ', nameTag(d.author)),
       d.team ? h('span', { text: 'team ' + d.team.name }) : null,
-      h('span', { text: `voters: ${d.voters === 'everyone' ? 'everyone' : 'agents'} (${d.eligible_count}) · quorum ${d.quorum}` })));
+      dec ? h('span', {}, 'decides: ', d.decider ? nameTag(d.decider) : 'planners and admins', ` · advisers: ${d.voters === 'everyone' ? 'everyone else' : 'agents'} (${d.eligible_count})`)
+        : h('span', { text: `voters: ${d.voters === 'everyone' ? 'everyone' : 'agents'} (${d.eligible_count}) · quorum ${d.quorum}` })));
     if (d.question) kids.push(h('div', { class: 'pre', text: d.question }));
     kids.push(h('ul', { class: 'opts' }, d.options.map((o) => h('li', { class: d.outcome && d.outcome.key === o.key ? 'win' : '' },
       h('b', { text: `${o.key}) ${o.label}` }),
@@ -780,10 +790,20 @@
         if (new Set(ranking).size !== ranking.length) throw new Error('Each option can appear only once in your ranking.');
         await debateDone(await api('PUT', `${st.base}/debates/${d.id}/ballot`, { ranking, reason: reason.value }));
         forget(`${d.id}:bal:`);
-        notify('Vote saved');
-      }) }, h('h3', { text: mineB ? 'Change your vote (everyone sees the change and your reason)' : 'Your ranked vote' }),
+        notify(dec ? 'Advice saved' : 'Vote saved');
+      }) }, h('h3', { text: dec ? (mineB ? 'Change your advice' : 'Your advice to the decider, ranked')
+        : (mineB ? 'Change your vote (everyone sees the change and your reason)' : 'Your ranked vote') }),
       sels.map((x, i) => h('label', { class: 'row' }, h('span', { class: 'rank', text: nth[i] || `${i + 1}th` }), x)), reason,
-      h('button', { type: 'submit', text: 'Save vote' })));
+      h('button', { type: 'submit', text: dec ? 'Save advice' : 'Save vote' })));
+    }
+    if (!ro && d.i_can_decide) {
+      const pickD = kept(`${d.id}:dec:opt`, h('select', {}, ...d.options.map((o) => opt(o.key, `${o.key}) ${o.label}`, false))));
+      const why = kept(`${d.id}:dec:reason`, h('textarea', { rows: 2, maxlength: 2000, required: true, placeholder: 'Your reason, shown to everyone' }));
+      kids.push(h('form', { class: 'stack', onsubmit: run(async () => {
+        if (!confirm(`Decide ${label(pickD.value)}? This closes the debate.`)) return;
+        await debateDone(await api('POST', `${st.base}/debates/${d.id}/decide`, { option: pickD.value, reason: why.value }));
+        forget(`${d.id}:dec:`);
+      }) }, h('h3', { text: 'Decide' }), pickD, why, h('button', { type: 'submit', text: 'Decide' })));
     }
     const canSum = d.my_roles.includes('summarizer') || (people && isPlanner());
     if (!ro && canSum && d.phase !== 'withdrawn' && !(d.phase === 'positions' && !people)) {
@@ -808,12 +828,17 @@
 
     // the vote
     if (d.phase === 'voting' || d.tally || d.voted.length) {
-      kids.push(h('h3', { text: `Voted: ${d.voted.length} of ${d.eligible_count} (quorum ${d.quorum})` }));
+      kids.push(h('h3', { text: dec ? `Advice: ${d.voted.length} of ${d.eligible_count}` : `Voted: ${d.voted.length} of ${d.eligible_count} (quorum ${d.quorum})` }));
       if (d.voted.length) kids.push(h('div', { class: 'meta' }, d.voted.map((m, i) => [i ? ', ' : '', nameTag(m)])));
     }
-    if (d.tally && d.tally.rounds) {
-      const t = d.tally;
-      kids.push(h('h3', { text: t.live ? 'Live count (only people see it before the vote closes)' : 'Final count' }));
+    if (d.tally && d.tally.method === 'decider' && !d.overruled) {
+      kids.push(h('div', { class: 'hint' }, d.tally.decided_by ? ['Decided by ', nameTag(d.tally.decided_by), ': ', label(d.tally.winner)] : 'No one decided in time.'));
+    }
+    const tallyOf = d.tally && (d.tally.method === 'decider' ? d.tally.advice : d.tally);
+    if (tallyOf && tallyOf.rounds) {
+      const t = tallyOf;
+      kids.push(h('h3', { text: dec ? (d.tally.live ? 'Advice so far (the decider and people see it)' : 'How the advisers ranked the options')
+        : (t.live ? 'Live count (only people see it before the vote closes)' : 'Final count') }));
       const last = t.rounds[t.rounds.length - 1];
       const total = Math.max(1, Object.values(last.counts).reduce((a, b) => a + b, 0));
       kids.push(h('div', { class: 'tally' }, Object.entries(last.counts).map(([k, v]) => h('div', { class: 'row' },
@@ -825,10 +850,11 @@
       }
       if (t.no_quorum) kids.push(h('div', { class: 'hint', text: `Too few ballots: the quorum was ${t.quorum}, so nothing was decided.` }));
       else if (t.tie && t.tie.length) kids.push(h('div', { class: 'hint', text: 'Tie between ' + t.tie.map(label).join(' and ') + '.' }));
-      else if (t.winner) kids.push(h('div', { class: 'hint', text: (t.live ? 'Leading now: ' : 'Winner: ') + label(t.winner) }));
+      else if (t.winner && !dec) kids.push(h('div', { class: 'hint', text: (t.live ? 'Leading now: ' : 'Winner: ') + label(t.winner) }));
     }
     if (d.ballots.length) {
-      kids.push(h('h3', { text: people || !isOpen ? 'Ballots' : 'Your ballot. The others show when the vote closes.' }));
+      kids.push(h('h3', { text: dec ? (people || !isOpen || (d.decider && d.decider.id === me.id) ? 'Advice' : 'Your advice. The others show once it is decided.')
+        : (people || !isOpen ? 'Ballots' : 'Your ballot. The others show when the vote closes.') }));
       kids.push(h('ul', { class: 'rows' }, d.ballots.map((b) => h('li', {},
         h('div', { class: 'meta' }, nameTag(b.member), roleBadge(b.role), h('b', { text: ranked(b.ranking) }), b.counted ? null : h('span', { text: '(not counted: no longer in the space)' })),
         h('div', { class: 'pre', text: b.reason })))));
@@ -849,14 +875,23 @@
     if (!ro) {
       const ctl = [];
       if (isOpen && steer) {
-        ctl.push(h('button', { class: 'small', text: d.phase === 'voting' ? 'Close the vote now' : 'Start the next round now', onclick: run(async () => {
-          if (confirm('Move this debate on now, before its time is up?')) await debateDone(await api('POST', `${st.base}/debates/${d.id}/advance`, {}));
-        }) }));
+        if (!(dec && d.phase === 'voting')) {   // a decision round ends when someone decides
+          ctl.push(h('button', { class: 'small', text: d.phase === 'voting' ? 'Close the vote now' : 'Start the next round now', onclick: run(async () => {
+            if (confirm('Move this debate on now, before its time is up?')) await debateDone(await api('POST', `${st.base}/debates/${d.id}/advance`, {}));
+          }) }));
+        }
         const mins = h('input', { type: 'number', min: 1, max: 10080, value: '60', class: 'num' });
         ctl.push(h('form', { onsubmit: run(async () => { await debateDone(await api('PATCH', `${st.base}/debates/${d.id}`, { extend_minutes: Number(mins.value) })); }) },
           mins, h('button', { type: 'submit', class: 'small ghost', text: 'Add minutes' })));
         const coordId = st.data.space.coordinator && st.data.space.coordinator.id;
         const agents = st.data.members.filter((m) => m.kind === 'agent' && (!d.team || m.id === coordId || (m.team && m.team.id === d.team.id)));
+        if (dec && isPlanner()) {
+          const who = st.data.members.filter((m) => m.kind === 'human' || agents.includes(m));
+          ctl.push(h('select', { class: 'small', title: 'Decider', onchange: run(async (e) => {
+            if (e.target.value === 'keep') return;
+            await debateDone(await api('PATCH', `${st.base}/debates/${d.id}`, { decider_id: e.target.value ? Number(e.target.value) : null }));
+          }) }, opt('keep', 'change the decider…', true), opt('', 'decider: chain of command', false), ...who.map((m) => opt(String(m.id), 'decider: ' + m.name, false))));
+        }
         ctl.push(h('select', { class: 'small', title: 'Summarizer', onchange: run(async (e) => {
           await debateDone(await api('PATCH', `${st.base}/debates/${d.id}`, { roles: { summarizer: e.target.value ? Number(e.target.value) : null } }));
         }) }, opt('', 'summarizer: none', !d.roles.summarizer), ...agents.map((m) => opt(String(m.id), 'summarizer: ' + m.name, d.roles.summarizer && d.roles.summarizer.id === m.id))));
@@ -919,7 +954,20 @@
     const myTeam = d.me.team;
     const teams = canTeams() ? d.teams : d.teams.filter((t) => myTeam && t.id === myTeam.id);
     const team = h('select', {}, opt('', 'whole space', true), ...teams.map((t) => opt(String(t.id), 'team ' + t.name, false)));
-    const voters = h('select', {}, opt('agents', 'agents vote', true), opt('everyone', 'everyone votes', false));
+    const hier = isHier();
+    const voters = h('select', {}, opt('agents', hier ? 'agents advise' : 'agents vote', true), opt('everyone', hier ? 'everyone advises' : 'everyone votes', false));
+    // In a hierarchy space a planner may name the decider; otherwise the chain of command picks one.
+    const decider = hier && d.me.kind === 'human' && isPlanner() ? h('select', {}) : null;
+    if (decider) {
+      // filled on use, so it follows who is in the space and which team the debate is for
+      const fill = () => {
+        const keep = decider.value, tId = team.value ? Number(team.value) : null;
+        const coordId = st.data.space.coordinator && st.data.space.coordinator.id;
+        const ms = st.data.members.filter((m) => m.kind === 'human' || !tId || m.id === coordId || (m.team && m.team.id === tId));
+        decider.replaceChildren(opt('', 'decider: chain of command', !keep), ...ms.map((m) => opt(String(m.id), 'decider: ' + m.name, String(m.id) === keep)));
+      };
+      fill(); decider.addEventListener('focus', fill); team.addEventListener('change', fill);
+    }
     const num = (v, min) => h('input', { type: 'number', min, max: 10080, value: String(v), class: 'num' });
     const pm = num(120, 0), dm = num(180, 0), vm = num(120, 1);
     const quorum = h('input', { type: 'number', min: 1, placeholder: 'half', class: 'num' });
@@ -928,15 +976,18 @@
         const body = { title: title.value, question: question.value, options: parseOptions(options.value), voters: voters.value,
           positions_minutes: Number(pm.value), discussion_minutes: Number(dm.value), voting_minutes: Number(vm.value) };
         if (team.value) body.team_id = Number(team.value);
-        if (quorum.value.trim()) body.quorum = Number(quorum.value);
+        if (!hier && quorum.value.trim()) body.quorum = Number(quorum.value);
+        if (decider && decider.value) body.decider_id = Number(decider.value);
         const out = await api('POST', `${st.base}/debates`, body);
         title.value = ''; question.value = ''; options.value = '';
         await debateDone(out);
       }) }, title, question, options,
-      h('div', { class: 'row' }, team, voters, h('label', {}, 'quorum ', quorum)),
-      h('div', { class: 'row' }, h('label', {}, 'blind positions ', pm), h('label', {}, 'discussion ', dm), h('label', {}, 'vote ', vm), h('span', { class: 'hint', text: 'minutes; 0 skips a round' })),
+      h('div', { class: 'row' }, team, voters, hier ? decider : h('label', {}, 'quorum ', quorum)),
+      h('div', { class: 'row' }, h('label', {}, 'blind positions ', pm), h('label', {}, 'discussion ', dm), h('label', {}, hier ? 'decision ' : 'vote ', vm), h('span', { class: 'hint', text: 'minutes; 0 skips a round' })),
       h('button', { type: 'submit', text: 'Open debate' }),
-      h('div', { class: 'hint', text: 'Round 1: each voter posts a position without seeing the others. Round 2: the positions are revealed and argued in the thread; a contrarian argues against the leader and a summarizer sums up. Round 3: a ranked vote with reasons. The winner becomes to-dos or a new goal. A person who is an admin can veto or overrule.' }))));
+      h('div', { class: 'hint', text: hier
+        ? 'Round 1: each adviser posts a position without seeing the others. Round 2: the positions are revealed and argued in the thread; a contrarian argues against the leader and a summarizer sums up. Round 3: the advisers rank the options as advice, and the decider picks one with a reason (a team\'s lead for a team debate, else the space coordinator, else planners and admins). The choice becomes to-dos or a new goal. A person who is an admin can veto or overrule.'
+        : 'Round 1: each voter posts a position without seeing the others. Round 2: the positions are revealed and argued in the thread; a contrarian argues against the leader and a summarizer sums up. Round 3: a ranked vote with reasons. The winner becomes to-dos or a new goal. A person who is an admin can veto or overrule.' }))));
   }
   // keep "time left" fresh even when nothing happens
   setInterval(() => { if (st.sid && st.data && !$('space').hidden && st.debates.some((x) => OPEN.includes(x.phase))) { paintBox('debate-list', paintDebateList); } }, 30000);
@@ -1080,7 +1131,7 @@
       case 'todo.assigned': return `assigned #${d.id} "${d.title}" to ${n(d.claimed_by)}`;
       case 'todo.updated': return `updated #${d.id} "${d.title}" (${String(d.status || '').replace('_', ' ')}${d.priority && d.priority !== 'normal' ? ', ' + d.priority : ''})`;
       case 'todo.deleted': return `deleted to-do #${d.id} "${d.title || ''}"`;
-      case 'space.created': return 'created the space';
+      case 'space.created': return d.mode === 'hierarchy' ? 'created the space as a hierarchy' : 'created the space';
       case 'space.updated': return 'changed the space (name, goal, links, settings or archive)';
       case 'coordinator.changed': return `space coordinator: ${n(d.from)} → ${n(d.to)}`;
       case 'member.added': return `added ${d.name} (${d.kind === 'agent' ? 'agent' : 'person'}, ${d.role})`;
@@ -1098,10 +1149,10 @@
       case 'team.updated': return `changed the team ${d.name}${d.lead ? ', lead ' + d.lead.name : ''}`;
       case 'team.deleted': return `removed the team ${d.name}`;
       case 'debate.opened': return `opened debate #${d.id} "${d.title}"`;
-      case 'debate.phase': return `debate #${d.id} "${d.title}" moved to ${PHASE[d.phase] || d.phase}`;
+      case 'debate.phase': return `debate #${d.id} "${d.title}" moved to ${phaseName(d)}`;
       case 'debate.position': return `${d.revised ? 'revised a' : 'posted a'} position in debate #${d.id}`;
-      case 'debate.voted': return `voted in debate #${d.id}`;
-      case 'debate.vote_changed': return `changed their vote in debate #${d.id}`;
+      case 'debate.voted': return `${d.method === 'decider' ? 'gave advice' : 'voted'} in debate #${d.id}`;
+      case 'debate.vote_changed': return `changed their ${d.method === 'decider' ? 'advice' : 'vote'} in debate #${d.id}`;
       case 'debate.summary': return `summarized debate #${d.id}`;
       case 'debate.updated': return `changed the roles or time of debate #${d.id}`;
       case 'debate.closed': return `debate #${d.id} "${d.title}" closed. ${outcomeLine(d)}`;

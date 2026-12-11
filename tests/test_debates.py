@@ -449,13 +449,44 @@ class TestLapsingClaims(DebateBase):
         self.assertEqual(self.a1.st("POST", self.S + f"/todos/{tid}/claim"), 409)
 
 
+def old_schema(version):
+    """The tables as an older version made them, without the columns added since."""
+    old = spaces.SCHEMA.replace("  mode TEXT NOT NULL DEFAULT 'council',\n", "")
+    for col in ("  method TEXT NOT NULL DEFAULT 'vote',\n", "  decider_id INTEGER REFERENCES members(id),\n",
+                "  deciders TEXT NOT NULL DEFAULT '[]',\n", "  final_decider_id INTEGER REFERENCES members(id),\n"):
+        old = old.replace(col, "")
+    if version == 2:
+        old = old.replace("  team_id INTEGER,\n", "").replace("  debate_id INTEGER,\n", "")
+        old = "\n".join(l for l in old.splitlines() if "messages_team" not in l)
+        # version 2 had no teams or debates at all
+        old += "".join(f"\nDROP TABLE {t};" for t in ("debate_actions", "debate_summaries", "debate_ballot_changes",
+                                                       "debate_ballots", "debate_positions", "debate_roles", "debates", "teams"))
+    return old
+
+
 class TestMigration(unittest.TestCase):
+    def test_version_3_database_upgrades(self):
+        path = os.path.join(tempfile.mkdtemp(), "v3.db")
+        c = sqlite3.connect(path)
+        c.executescript(old_schema(3))
+        c.execute("PRAGMA user_version=3")
+        c.execute("INSERT INTO spaces(id,name,created_at,updated_at) VALUES('s','S',0,0)")
+        c.execute("INSERT INTO debates(space_id,title,options,quorum,minutes,phase,created_at,updated_at) "
+                  "VALUES('s','t','[]',1,'{}','decided',0,0)")
+        c.commit(); c.close()
+        store = spaces.Store(path)
+        c = sqlite3.connect(path)
+        self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 4)
+        self.assertEqual(c.execute("SELECT mode FROM spaces").fetchone()[0], "council")    # old spaces vote, as before
+        self.assertEqual(c.execute("SELECT method, decider_id FROM debates").fetchone(), ("vote", None))
+        c.close()
+        spaces.Store(path)
+
     def test_version_2_database_upgrades(self):
         tmp = tempfile.mkdtemp()
         path = os.path.join(tmp, "old.db")
         # Build a version 2 database: the old tables, without the new columns.
-        old = spaces.SCHEMA.replace("  team_id INTEGER,\n", "").replace("  debate_id INTEGER,\n", "")
-        old = "\n".join(l for l in old.splitlines() if "messages_team" not in l)
+        old = old_schema(2)
         c = sqlite3.connect(path)
         c.executescript(old)
         c.execute("PRAGMA user_version=2")
@@ -463,9 +494,11 @@ class TestMigration(unittest.TestCase):
         c.commit(); c.close()
         store = spaces.Store(path)
         c = sqlite3.connect(path)
-        self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 4)
+        self.assertEqual(c.execute("SELECT mode FROM spaces").fetchone()[0], "council")
         self.assertIn("team_id", [r[1] for r in c.execute("PRAGMA table_info(members)")])
         self.assertIn("debate_id", [r[1] for r in c.execute("PRAGMA table_info(messages)")])
+        self.assertIn("decider_id", [r[1] for r in c.execute("PRAGMA table_info(debates)")])   # made new, whole
         c.close()
         settings = store.read(lambda c: store.settings(c, "s"))
         self.assertNotIn("claim_ttl_hours", settings)
@@ -475,8 +508,7 @@ class TestMigration(unittest.TestCase):
     def test_failed_upgrade_changes_nothing(self):
         tmp = tempfile.mkdtemp()
         path = os.path.join(tmp, "half.db")
-        old = spaces.SCHEMA.replace("  team_id INTEGER,\n", "").replace("  debate_id INTEGER,\n", "")
-        old = "\n".join(l for l in old.splitlines() if "messages_team" not in l)
+        old = old_schema(2)
         c = sqlite3.connect(path)
         c.executescript(old)
         c.execute("ALTER TABLE messages ADD COLUMN debate_id INTEGER")     # makes the third step fail

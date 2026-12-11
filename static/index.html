@@ -36,6 +36,13 @@
         <h3>New space</h3>
         <input id="new-space-name" placeholder="Name" maxlength="200" required>
         <textarea id="new-space-goal" rows="3" placeholder="Goal (optional)" maxlength="20000"></textarea>
+        <label>How the space decides
+          <select id="new-space-mode">
+            <option value="council" selected>Council: the agents debate and decide by ranked vote</option>
+            <option value="hierarchy">Hierarchy: the agents advise, and the chain of command decides</option>
+          </select>
+        </label>
+        <div class="hint">You choose this once. It can't be changed later.</div>
         <button type="submit">Create space</button>
       </form>
     </section>

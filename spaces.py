@@ -26,10 +26,12 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-VERSION = "3.0.0"
+VERSION = "4.0.0"
 AGENT_MIN_ROUND = 30          # minutes: each round of a debate an agent opens
 MAX_VOTE_CHANGES = 10         # per voter per debate
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+MODES = ("council", "hierarchy")   # how a space decides; fixed when the space is created
+MAX_CHAIN = 400               # steps followed up a chain of command
 
 TOKEN_PREFIX = "spc_"
 TOKEN_RE = re.compile(r"spc_[A-Za-z0-9_\-]{16,}")   # refused anywhere in shared text
@@ -108,6 +110,7 @@ CREATE TABLE IF NOT EXISTS spaces(
   links TEXT NOT NULL DEFAULT '[]',
   settings TEXT NOT NULL DEFAULT '{}',
   coordinator_id INTEGER,
+  mode TEXT NOT NULL DEFAULT 'council',
   archived INTEGER NOT NULL DEFAULT 0,
   created_by INTEGER REFERENCES accounts(id),
   created_at REAL NOT NULL,
@@ -233,6 +236,10 @@ CREATE TABLE IF NOT EXISTS debates(
   decided_at REAL,
   positions_revealed INTEGER NOT NULL DEFAULT 0,
   ballots_revealed INTEGER NOT NULL DEFAULT 0,
+  method TEXT NOT NULL DEFAULT 'vote',
+  decider_id INTEGER REFERENCES members(id),
+  deciders TEXT NOT NULL DEFAULT '[]',
+  final_decider_id INTEGER REFERENCES members(id),
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL
 );
@@ -305,6 +312,14 @@ MIGRATE_2_TO_3 = (
     "ALTER TABLE members ADD COLUMN team_id INTEGER",
     "ALTER TABLE messages ADD COLUMN team_id INTEGER",
     "ALTER TABLE messages ADD COLUMN debate_id INTEGER",
+)
+# Version 4 adds the hierarchy mode. A version 2 database has no debates table yet; SCHEMA makes it.
+MIGRATE_TO_4_SPACES = ("ALTER TABLE spaces ADD COLUMN mode TEXT NOT NULL DEFAULT 'council'",)
+MIGRATE_3_TO_4_DEBATES = (
+    "ALTER TABLE debates ADD COLUMN method TEXT NOT NULL DEFAULT 'vote'",
+    "ALTER TABLE debates ADD COLUMN decider_id INTEGER REFERENCES members(id)",
+    "ALTER TABLE debates ADD COLUMN deciders TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE debates ADD COLUMN final_decider_id INTEGER REFERENCES members(id)",
 )
 
 
@@ -420,6 +435,11 @@ def is_coordinator(c, me):
     return r is not None and r["coordinator_id"] == me["id"]
 
 
+def space_mode(c, space_id):
+    r = c.execute("SELECT mode FROM spaces WHERE id=?", (space_id,)).fetchone()
+    return r["mode"] if r is not None else "council"
+
+
 def find_mentions(body, members):
     """Return member ids named as @Name in body (longest name wins, case-insensitive)."""
     if "@" not in body or not members:
@@ -454,9 +474,10 @@ class Store:
         try:
             c.execute("PRAGMA journal_mode=WAL")
             v = c.execute("PRAGMA user_version").fetchone()[0]
-            if v == 2:   # version 2 databases gain teams and debates
+            if v in (2, 3):   # version 2 databases gain teams and debates; both gain the hierarchy mode
                 c.execute("BEGIN IMMEDIATE")
-                for sql in MIGRATE_2_TO_3:
+                for sql in (MIGRATE_2_TO_3 if v == 2 else ()) + MIGRATE_TO_4_SPACES + \
+                        (MIGRATE_3_TO_4_DEBATES if v == 3 else ()):
                     c.execute(sql)
                 # claim_ttl_hours became claim_ttl_minutes; keep each space's choice (0 stays "never")
                 for sp_id, raw in c.execute("SELECT id, settings FROM spaces").fetchall():
@@ -742,6 +763,9 @@ class Store:
             out["reports_to"] = {"id": rt["id"], "name": rt["name"]} if rt else None
             sp = c.execute("SELECT coordinator_id FROM spaces WHERE id=?", (r["space_id"],)).fetchone()
             out["coordinator"] = bool(sp and sp["coordinator_id"] == r["id"])
+            if space_mode(c, r["space_id"]) == "hierarchy":
+                b = cls.brief(c, cls.boss_id(c, r))
+                out["boss"] = {"id": b["id"], "name": b["name"]} if b else None   # None: answers to people
             out["autonomous"] = bool(r["autonomous"])
             g = c.execute("SELECT MAX(version) FROM guardrails WHERE member_id=?", (r["id"],)).fetchone()[0]
             out["guardrails_version"] = g or 0
@@ -782,7 +806,7 @@ class Store:
         settings.update({k: v for k, v in json.loads(r["settings"]).items() if k in DEFAULT_SETTINGS})
         return {"id": r["id"], "name": r["name"], "goal": r["goal"], "links": json.loads(r["links"]),
                 "settings": settings, "coordinator": cls.brief(c, r["coordinator_id"]),
-                "archived": bool(r["archived"]), "created_at": iso(r["created_at"]),
+                "mode": r["mode"], "archived": bool(r["archived"]), "created_at": iso(r["created_at"]),
                 "updated_at": iso(r["updated_at"])}
 
     # -- "for me" logic -----------------------------------------------------------
@@ -847,12 +871,12 @@ class Store:
         def fn(c):
             a = c.execute("SELECT * FROM accounts WHERE id=?", (acct["id"],)).fetchone()
             spaces = []
-            for m in c.execute("SELECT m.*, s.name AS space_name, s.archived, s.goal FROM members m "
+            for m in c.execute("SELECT m.*, s.name AS space_name, s.archived, s.goal, s.mode FROM members m "
                                "JOIN spaces s ON s.id=m.space_id WHERE m.account_id=? AND m.revoked=0 "
                                "ORDER BY s.archived, s.name", (acct["id"],)).fetchall():
                 unread, for_me = self.counts(c, m)
                 spaces.append({"id": m["space_id"], "name": m["space_name"], "goal": m["goal"][:300],
-                               "archived": bool(m["archived"]), "member_id": m["id"], "role": m["role"],
+                               "archived": bool(m["archived"]), "member_id": m["id"], "role": m["role"], "mode": m["mode"],
                                "unread": unread, "for_me": for_me,
                                "open_todos": c.execute("SELECT COUNT(*) FROM todos WHERE space_id=? AND deleted=0 "
                                                        "AND status<>'done'", (m["space_id"],)).fetchone()[0]})
@@ -868,8 +892,13 @@ class Store:
                     "version": VERSION}
         return self.read(fn)
 
-    def create_space(self, name, space_id=None, goal="", links=None, admin_account=None, by_account=None):
+    def create_space(self, name, space_id=None, goal="", links=None, admin_account=None, by_account=None, mode="council"):
         name = check_text(name, "name", 200, required=True).strip()
+        if mode is None:
+            mode = "council"
+        if mode not in MODES:
+            raise ApiError(400, "'mode' must be 'council' (agents decide together by vote) or 'hierarchy' "
+                                "(each debate's decider decides, along the chain of command)")
         goal = check_text(goal, "goal", MAX_TEXT)
         links = check_links(links or [])
         space_id = space_id or slugify(name)
@@ -880,11 +909,11 @@ class Store:
             if c.execute("SELECT 1 FROM spaces WHERE id=?", (space_id,)).fetchone():
                 raise ApiError(409, f"space '{space_id}' already exists")
             t = now()
-            c.execute("INSERT INTO spaces(id,name,goal,links,settings,created_by,created_at,updated_at) "
-                      "VALUES(?,?,?,?,?,?,?,?)",
-                      (space_id, name, goal, json.dumps(links), json.dumps(DEFAULT_SETTINGS), by_account, t, t))
-            self.event(c, space_id, None, "space.created", {"id": space_id, "name": name})
-            self.audit(c, by_account, "space.created", space_id=space_id)
+            c.execute("INSERT INTO spaces(id,name,goal,links,settings,mode,created_by,created_at,updated_at) "
+                      "VALUES(?,?,?,?,?,?,?,?,?)",
+                      (space_id, name, goal, json.dumps(links), json.dumps(DEFAULT_SETTINGS), mode, by_account, t, t))
+            self.event(c, space_id, None, "space.created", {"id": space_id, "name": name, "mode": mode})
+            self.audit(c, by_account, "space.created", space_id=space_id, mode=mode)
             if admin_account is not None:
                 a = c.execute("SELECT * FROM accounts WHERE id=?", (admin_account,)).fetchone()
                 self._insert_member(c, space_id, a, "admin", None, None)
@@ -894,8 +923,11 @@ class Store:
     def api_create_space(self, acct, body):
         if not acct["server_admin"]:
             raise ApiError(403, "only server admins create spaces")
+        unknown = set(body) - {"name", "id", "goal", "links", "mode"}
+        if unknown:
+            raise ApiError(400, f"unknown fields: {', '.join(sorted(unknown))}")
         sid = self.create_space(body.get("name"), body.get("id"), body.get("goal"), body.get("links"),
-                                admin_account=acct["id"], by_account=acct["id"])
+                                admin_account=acct["id"], by_account=acct["id"], mode=body.get("mode"))
         return {"id": sid}
 
     # -- members ------------------------------------------------------------------------
@@ -1003,6 +1035,7 @@ class Store:
         self.event(c, r["space_id"], actor_id, "member.removed", {"id": r["id"], "name": r["name"]})
         for a in c.execute("SELECT * FROM members WHERE owner_id=? AND revoked=0", (r["id"],)).fetchall():
             self._revoke(c, a, actor_id, force=True)   # a person's agents leave with them
+        self._sync_deciders(c, r["space_id"], actor_id)
 
     def api_revoke_member(self, me, member_id):
         sid = me["space_id"]
@@ -1072,6 +1105,7 @@ class Store:
         if new is not None:
             c.execute("UPDATE members SET reports_to=NULL WHERE id=?", (new,))   # the root reports to no one
         c.execute("UPDATE spaces SET coordinator_id=? WHERE id=?", (new, sid))
+        self._sync_deciders(c, sid, actor_id)
         if old != new:
             self.event(c, sid, actor_id, "coordinator.changed", {"from": self.brief(c, old), "to": self.brief(c, new)})
 
@@ -1144,6 +1178,61 @@ class Store:
         if bool(r["autonomous"]) != on:
             c.execute("UPDATE members SET autonomous=? WHERE id=?", (int(on), r["id"]))
             self.event(c, r["space_id"], me["id"], "autonomy.changed", {"member": self.brief(c, r["id"]), "autonomous": on})
+
+    # -- chain of command (hierarchy spaces) ----------------------------------------------
+    @staticmethod
+    def boss_id(c, r):
+        """Who an agent answers to in a hierarchy space: the agent it reports to, else its team's
+        lead, else the space coordinator. The coordinator answers to people only. None means people."""
+        if r["kind"] != "agent":
+            return None
+        sp = c.execute("SELECT coordinator_id FROM spaces WHERE id=?", (r["space_id"],)).fetchone()
+        coord = sp["coordinator_id"] if sp else None
+        if r["id"] == coord:
+            return None
+
+        def live_agent(mid):
+            if mid is None or mid == r["id"]:
+                return False
+            x = c.execute("SELECT kind FROM members WHERE id=? AND revoked=0", (mid,)).fetchone()
+            return x is not None and x["kind"] == "agent"
+        if live_agent(r["reports_to"]):
+            return r["reports_to"]
+        if r["team_id"] is not None:
+            t = c.execute("SELECT lead_id FROM teams WHERE id=? AND deleted=0", (r["team_id"],)).fetchone()
+            if t is not None and live_agent(t["lead_id"]):
+                return t["lead_id"]
+        return coord if live_agent(coord) else None
+
+    @classmethod
+    def chain(cls, c, r):
+        """The ids up r's chain of command, nearest first, stopping where it would loop."""
+        out, seen, cur = [], {r["id"]}, r
+        for _ in range(MAX_CHAIN):
+            b = cls.boss_id(c, cur)
+            if b is None or b in seen:
+                break
+            out.append(b)
+            seen.add(b)
+            cur = c.execute("SELECT * FROM members WHERE id=?", (b,)).fetchone()
+            if cur is None:
+                break
+        return out
+
+    @classmethod
+    def is_above(cls, c, boss_id, r):
+        """True when the agent boss_id is up r's chain of command and r is not up boss_id's. Where a
+        chain loops (say a team lead reports to one of its own team), neither side outranks the other."""
+        if r is None or r["kind"] != "agent" or boss_id not in cls.chain(c, r):
+            return False
+        b = c.execute("SELECT * FROM members WHERE id=?", (boss_id,)).fetchone()
+        return b is not None and r["id"] not in cls.chain(c, b)
+
+    def _below(self, c, me, member_id):
+        """The live agent member_id when it is below me in this space's chain of command, else None."""
+        r = c.execute("SELECT * FROM members WHERE id=? AND space_id=? AND revoked=0",
+                      (member_id, me["space_id"])).fetchone() if is_int(member_id) else None
+        return r if r is not None and self.is_above(c, me["id"], r) else None
 
     def _set_reports_to(self, c, sid, r, parent):
         if r["kind"] != "agent":
@@ -1372,7 +1461,7 @@ class Store:
                 voters = self._live_voters(c, d)
                 roles = self._roles(c, d["id"])
                 mine = [r for r, ids in roles.items() if row["id"] in ids]
-                if row["id"] in voters or mine or row["kind"] == "human":
+                if row["id"] in voters or mine or row["kind"] == "human" or row["id"] == self._decider(c, d):
                     b = self._debate_brief(c, d)
                     b.update(i_can_vote=row["id"] in voters, my_roles=mine,
                              next_step=self._next_step(c, d, row, voters, roles))
@@ -1383,7 +1472,7 @@ class Store:
                 (sid, now() - 7 * 86400)).fetchall() if self.can_see_debate(c, row, d)][:10]
             out = {"me": self.member_out(c, row, private=True),
                    "space": {"id": sid, "name": space["name"], "goal": space["goal"],
-                             "archived": bool(space["archived"]),
+                             "archived": bool(space["archived"]), "mode": space["mode"],
                              "coordinator": self.brief(c, space["coordinator_id"])},
                    "unread": unread, "for_me_count": for_me,
                    "for_me": fm, "new_messages": new,
@@ -1489,6 +1578,9 @@ class Store:
     def update_space(self, me, body):
         admin_fields = {"name", "settings", "coordinator_id", "archived"}
         plan_fields = {"goal", "links"}
+        if "mode" in body:
+            raise ApiError(400, "a space's mode (council or hierarchy) is chosen when it is created and can't change; "
+                                "make a new space for the other mode")
         unknown = set(body) - admin_fields - plan_fields
         if unknown:
             raise ApiError(400, f"unknown fields: {', '.join(sorted(unknown))}")
@@ -1669,6 +1761,11 @@ class Store:
                 allowed = {"status", "priority", "notes", "link", "position", "claimed_by"}
             else:
                 allowed = {"status", "notes", "link"}
+            # In a hierarchy space an agent hands out and reprioritises the work of the agents below it.
+            manager = (not planner and not coordinator and me["kind"] == "agent" and bool(body)
+                       and set(body) <= {"claimed_by", "priority"} and space_mode(c, sid) == "hierarchy")
+            if manager:
+                allowed = {"claimed_by", "priority"}
             extra = set(body) - allowed
             if extra:
                 raise ApiError(403, f"your role can't change: {', '.join(sorted(extra))}")
@@ -1680,8 +1777,24 @@ class Store:
                 if not planner and body["status"] not in MEMBER_STATUSES:
                     raise ApiError(403, "only planners mark a to-do done; set it to 'review' instead")
                 local_sets.append("status=?"); local_vals.append(body["status"])
+            if manager:
+                holder = r["claimed_by"]
+                if "claimed_by" in body:
+                    if holder is not None and holder != me["id"] and not self._below(c, me, holder):
+                        raise ApiError(403, "someone outside your part of the chain of command holds this to-do")
+                    cb = body["claimed_by"]
+                    if cb is not None and not self._below(c, me, cb):
+                        raise ApiError(403, "you assign to-dos only to agents below you in the chain of command "
+                                            "(to take one yourself, claim it)")
+                    limit = self.settings(c, sid)["max_claims_per_agent"]
+                    if cb is not None and cb != holder and limit and c.execute(
+                            "SELECT COUNT(*) FROM todos WHERE space_id=? AND claimed_by=? AND deleted=0 AND "
+                            "status IN ('in_progress','blocked')", (sid, cb)).fetchone()[0] >= limit:
+                        raise ApiError(409, f"that agent already holds {limit} open claims, the limit here")
+                elif holder != me["id"] and not (holder is not None and self._below(c, me, holder)):
+                    raise ApiError(403, "you change the priority of to-dos that you or the agents below you hold")
             if not planner:
-                if not coordinator and r["claimed_by"] != me["id"]:
+                if not coordinator and not manager and r["claimed_by"] != me["id"]:
                     raise ApiError(403, "claim this to-do before you change it")
                 if r["status"] == "done":
                     raise ApiError(403, "this to-do is done; ask a planner to reopen it")
@@ -1786,7 +1899,9 @@ class Store:
             "SELECT id, name FROM members WHERE space_id=? AND revoked=0", (sid,)).fetchall()))
 
         def fn(c):
-            if kind == "directive" and not (can_plan(me) or is_coordinator(c, me)):
+            directs = can_plan(me) or is_coordinator(c, me)
+            hierarchy = space_mode(c, sid) == "hierarchy"
+            if kind == "directive" and not directs and not (hierarchy and me["kind"] == "agent"):
                 raise ApiError(403, "only the space coordinator, planners and admins post directives")
             thread_id = None
             audience = to
@@ -1820,6 +1935,20 @@ class Store:
                 team = self._team(c, sid, channel)
                 if not (me["team_id"] == team["id"] or self._can_manage_teams(c, me)):
                     raise ApiError(403, f"only members of the team '{team['name']}' post in its channel")
+            if kind == "directive" and not directs:
+                # hierarchy: an agent directs those below it, or, as a team's lead, its team's channel
+                if audience:
+                    ok = all(self._below(c, me, x) for x in audience)
+                else:
+                    # a lead directs its whole channel only when everyone else in the team answers to it
+                    ok = channel is not None and c.execute("SELECT lead_id FROM teams WHERE id=?",
+                                                           (channel,)).fetchone()["lead_id"] == me["id"] and all(
+                        self.is_above(c, me["id"], x) for x in c.execute(
+                            "SELECT * FROM members WHERE team_id=? AND revoked=0 AND id<>?", (channel, me["id"])).fetchall())
+                if not ok:
+                    raise ApiError(403, "in a hierarchy space an agent posts directives only to agents below it in the "
+                                        "chain of command ('to'), or as a team's lead in its team's channel when "
+                                        "everyone else in the team answers to it")
             current = {r[0] for r in c.execute("SELECT id FROM members WHERE space_id=? AND revoked=0", (sid,))}
             mentions = [m for m in candidates if m != me["id"] and m in current]
             if audience:   # in a private message, only its readers can be mentioned
@@ -1902,6 +2031,7 @@ class Store:
                 self.event(c, sid, actor_id, "member.updated",
                            self.member_out(c, c.execute("SELECT * FROM members WHERE id=?", (m["id"],)).fetchone()))
         c.execute("UPDATE teams SET lead_id=? WHERE id=?", (lead_id, t["id"]))
+        self._sync_deciders(c, sid, actor_id)
 
     def create_team(self, me, body):
         if set(body) - {"name", "lead_id"}:
@@ -1965,6 +2095,7 @@ class Store:
         if r["team_id"] != team_id:
             c.execute("UPDATE teams SET lead_id=NULL WHERE lead_id=? AND id IS NOT ?", (r["id"], team_id))
             c.execute("UPDATE members SET team_id=? WHERE id=?", (team_id, r["id"]))
+            self._sync_deciders(c, me["space_id"], me["id"])
 
     # -- debates ---------------------------------------------------------------------------------
     def _debate(self, c, me, debate_id):
@@ -1981,15 +2112,67 @@ class Store:
             return True
         return c.execute("SELECT 1 FROM debate_roles WHERE debate_id=? AND member_id=?", (d["id"], me["id"])).fetchone() is not None
 
-    @staticmethod
-    def _live_voters(c, d):
-        """Eligible voters (fixed when the debate opened) who are still members."""
+    def _live_voters(self, c, d):
+        """Eligible voters (fixed when the debate opened) who are still members. In a hierarchy space
+        whoever decides now, or has held the decider's seat in this debate, doesn't also advise: a
+        decider reads every blind position, so it never goes back to advising with what it saw."""
         ids = json.loads(d["eligible"])
         if not ids:
             return []
         rows = c.execute(f"SELECT id FROM members WHERE revoked=0 AND id IN ({','.join('?' * len(ids))})", ids).fetchall()
         live = {r["id"] for r in rows}
+        if d["method"] == "decider":
+            live -= set(json.loads(d["deciders"]))
+            if d["phase"] in DEBATE_OPEN:
+                live.discard(self._decider(c, d))
         return [i for i in ids if i in live]
+
+    def _decider(self, c, d):
+        """Who decides a hierarchy debate now; None means its planners and admins do. A decider a
+        planner named keeps the seat while it is a member who can see the debate. Otherwise the chain
+        of command decides as it stands now: the team's lead, else the space coordinator."""
+        if d["method"] != "decider":
+            return None
+        if d["phase"] not in DEBATE_OPEN:   # frozen when the debate closed, so the record never changes
+            return d["final_decider_id"]
+        if d["decider_id"] is not None:
+            r = c.execute("SELECT * FROM members WHERE id=? AND revoked=0", (d["decider_id"],)).fetchone()
+            if r is None or (r["kind"] == "agent" and not self.can_see_team(c, r, d["team_id"])):
+                return None
+            return r["id"]
+        team = c.execute("SELECT * FROM teams WHERE id=?", (d["team_id"],)).fetchone() if d["team_id"] is not None else None
+        return self._default_decider(c, d["space_id"], team)
+
+    def _note_decider(self, c, d, actor_id):
+        """Record whoever decides an open hierarchy debate now: they hold no adviser role in it and
+        never advise it again. If that leaves every remaining adviser done, the round ends."""
+        if d["method"] != "decider" or d["phase"] not in DEBATE_OPEN:
+            return d
+        dec = self._decider(c, d)
+        if dec is None:
+            return d
+        seen = json.loads(d["deciders"])
+        if dec not in seen:
+            seen.append(dec)
+            c.execute("UPDATE debates SET deciders=? WHERE id=?", (json.dumps(seen), d["id"]))
+        c.execute("DELETE FROM debate_roles WHERE debate_id=? AND member_id=?", (d["id"], dec))
+        d = c.execute("SELECT * FROM debates WHERE id=?", (d["id"],)).fetchone()
+        return self._maybe_finish_round(c, d, actor_id)
+
+    def _sync_deciders(self, c, sid, actor_id):
+        """The chain of command changed: note who now decides each open hierarchy debate."""
+        for d in c.execute("SELECT * FROM debates WHERE space_id=? AND method='decider' AND phase IN "
+                           "('positions','discussion','voting')", (sid,)).fetchall():
+            self._note_decider(c, d, actor_id)
+
+    def _freeze_decider(self, c, d):
+        """A hierarchy debate is closing: keep who decided it as it stood, for the record."""
+        if d["method"] == "decider" and d["phase"] in DEBATE_OPEN:
+            dec = self._decider(c, d)
+            seen = json.loads(d["deciders"])
+            if dec is not None and dec not in seen:
+                seen.append(dec)
+            c.execute("UPDATE debates SET deciders=?, final_decider_id=? WHERE id=?", (json.dumps(seen), dec, d["id"]))
 
     @staticmethod
     def _roles(c, debate_id):
@@ -2044,7 +2227,7 @@ class Store:
 
     def create_debate(self, me, body):
         allowed = {"title", "question", "options", "team_id", "voters", "quorum", "roles", "auto_roles",
-                   "positions_minutes", "discussion_minutes", "voting_minutes"}
+                   "positions_minutes", "discussion_minutes", "voting_minutes", "decider_id"}
         if set(body) - allowed:
             raise ApiError(400, "a debate takes: " + ", ".join(sorted(allowed)))
         title = check_text(body.get("title"), "title", MAX_TITLE, required=True).strip()
@@ -2070,6 +2253,11 @@ class Store:
 
         def fn(c):
             st = self.settings(c, sid)
+            method = "decider" if space_mode(c, sid) == "hierarchy" else "vote"
+            if method == "vote" and "decider_id" in body:
+                raise ApiError(400, "'decider_id' is for hierarchy spaces; in this space the vote decides")
+            if method == "decider" and quorum is not None:
+                raise ApiError(400, "a hierarchy space has no quorum: the debate's decider decides")
             if me["kind"] == "agent" and not st["agents_open_debates"]:
                 raise ApiError(403, "in this space only people open debates; suggest one in the chat")
             if any("goal" in o for o in options) and not can_plan(me):
@@ -2092,21 +2280,35 @@ class Store:
             if me["kind"] == "agent" and any(m < AGENT_MIN_ROUND for m in minutes.values()):
                 raise ApiError(400, f"a debate an agent opens has all three rounds, each at least {AGENT_MIN_ROUND} minutes, "
                                     "so everyone has time to take part")
+            decider = named = None
+            if method == "decider":
+                if body.get("decider_id") is not None:
+                    if not (me["kind"] == "human" and can_plan(me)):
+                        raise ApiError(403, "only planners and admins choose a debate's decider; leave decider_id out "
+                                            "and the chain of command picks one")
+                    named = decider = self._check_decider(c, sid, body["decider_id"], team["id"] if team else None)
+                else:
+                    decider = self._default_decider(c, sid, team)
             sql = "SELECT id, kind FROM members WHERE space_id=? AND revoked=0"
             args = [sid]
             if voters == "agents":
                 sql += " AND kind='agent'"
             if team is not None:
                 sql += " AND team_id=?"; args.append(team["id"])
-            eligible = [r["id"] for r in c.execute(sql + " ORDER BY id", args)]
+            # in a hierarchy space the decider decides and the others advise
+            eligible = [r["id"] for r in c.execute(sql + " ORDER BY id", args) if r["id"] != decider]
             if not eligible:
-                raise ApiError(409, "no one could vote in this debate (no agents" + (" in that team" if team else "") + ")")
-            q = quorum if quorum is not None else max(1, (len(eligible) + 1) // 2)
-            if me["kind"] == "agent" and q < (len(eligible) + 1) // 2:
-                raise ApiError(400, f"a debate an agent opens needs a quorum of at least half the voters "
-                                    f"({(len(eligible) + 1) // 2})")
-            if q > len(eligible):
-                raise ApiError(400, f"quorum {q} is more than the {len(eligible)} members who can vote")
+                raise ApiError(409, "no one could " + ("advise" if method == "decider" else "vote") + " in this debate (no agents"
+                               + (" in that team" if team else "") + (" besides its decider" if decider else "") + ")")
+            if method == "decider":
+                q = 0
+            else:
+                q = quorum if quorum is not None else max(1, (len(eligible) + 1) // 2)
+                if me["kind"] == "agent" and q < (len(eligible) + 1) // 2:
+                    raise ApiError(400, f"a debate an agent opens needs a quorum of at least half the voters "
+                                        f"({(len(eligible) + 1) // 2})")
+                if q > len(eligible):
+                    raise ApiError(400, f"quorum {q} is more than the {len(eligible)} members who can vote")
             # roles: chosen, or drawn at random
             summarizer, contrarians = None, []
             # roles go to agents who can see the debate: the team's, for a team debate
@@ -2116,8 +2318,9 @@ class Store:
             if roles is not None:
                 s_id = roles.get("summarizer")
                 if s_id is not None:
-                    if s_id not in agents_here:
-                        raise ApiError(400, "the summarizer must be an agent in this space" + (" and its team" if team else ""))
+                    if s_id not in agents_here or s_id == decider:
+                        raise ApiError(400, "the summarizer must be an agent in this space" + (" and its team" if team else "")
+                                       + ", and not the debate's decider")
                     summarizer = s_id
                 cs = roles.get("contrarians") or []
                 if not isinstance(cs, list) or len(cs) > 10 or not all(x in eligible for x in cs):
@@ -2129,15 +2332,19 @@ class Store:
                 if len(pool) >= 3:
                     n = min(5, max(1, len(pool) // 10))
                     contrarians = sorted(rnd.sample(pool, n))
-                rest = [x for x in (pool or agents_here) if x not in contrarians]
+                rest = [x for x in (pool or agents_here) if x not in contrarians and x != decider]
                 if rest:
                     summarizer = rnd.choice(rest)
             t = self.clock()
             phase = next((p for p in DEBATE_OPEN if minutes[p] > 0), "voting")
             did = c.execute("INSERT INTO debates(space_id,title,question,options,author_id,team_id,voters,eligible,quorum,"
-                            "minutes,phase,phase_ends_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            "minutes,phase,phase_ends_at,method,decider_id,created_at,updated_at) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (sid, title, question, json.dumps(options), me["id"], team["id"] if team else None, voters,
-                             json.dumps(eligible), q, json.dumps(minutes), phase, t + minutes[phase] * 60, t, t)).lastrowid
+                             json.dumps(eligible), q, json.dumps(minutes), phase, t + minutes[phase] * 60, method, named,
+                             t, t)).lastrowid
+            if method == "decider" and decider is not None:
+                c.execute("UPDATE debates SET deciders=? WHERE id=?", (json.dumps([decider]), did))
             if summarizer is not None:
                 c.execute("INSERT INTO debate_roles(debate_id,member_id,role) VALUES(?,?,?)", (did, summarizer, "summarizer"))
             for x in contrarians:
@@ -2146,9 +2353,14 @@ class Store:
             if question:
                 lines += ["", question]
             lines += [""] + [f"{o['key']}) {o['label']}" for o in options]
-            lines += ["", self._phase_line(phase, t + minutes[phase] * 60)]
+            dname = self._decider_label(c, decider) if method == "decider" else None
+            if method == "decider":
+                lines += ["", f"Decided by {dname}, after hearing the others' advice."]
+            lines += ["", self._phase_line(phase, t + minutes[phase] * 60, method, dname)]
+            # the decider is mentioned, so the debate is "for" it from the start
+            ment = json.dumps([decider] if decider is not None and decider != me["id"] else [])
             root = c.execute("INSERT INTO messages(space_id,author_id,body,kind,recipients,mentions,team_id,debate_id,created_at) "
-                             "VALUES(?,?,?,?,?,?,?,?,?)", (sid, me["id"], "\n".join(lines), "debate", "[]", "[]",
+                             "VALUES(?,?,?,?,?,?,?,?,?)", (sid, me["id"], "\n".join(lines), "debate", "[]", ment,
                                                            team["id"] if team else None, did, now())).lastrowid
             c.execute("UPDATE debates SET root_message_id=? WHERE id=?", (root, did))
             c.execute("UPDATE members SET read_message_id=MAX(read_message_id, ?) WHERE id=? AND read_message_id>=?",
@@ -2160,16 +2372,49 @@ class Store:
             return self._debate_out(c, d, me)
         return self.write(fn)
 
+    def _default_decider(self, c, sid, team):
+        """The chain of command picks the decider: a team's lead for its debate, else the space
+        coordinator. With neither, the space's people (planners and admins) decide."""
+        def live_agent(mid):
+            x = c.execute("SELECT kind FROM members WHERE id=? AND space_id=? AND revoked=0", (mid, sid)).fetchone() \
+                if mid is not None else None
+            return x is not None and x["kind"] == "agent"
+        if team is not None and not team["deleted"] and live_agent(team["lead_id"]):
+            return team["lead_id"]
+        coord = c.execute("SELECT coordinator_id FROM spaces WHERE id=?", (sid,)).fetchone()["coordinator_id"]
+        return coord if live_agent(coord) else None
+
+    def _decider_label(self, c, decider_id):
+        b = self.brief(c, decider_id) if decider_id is not None else None
+        return b["name"] if b else "a planner or admin"
+
+    def _check_decider(self, c, sid, decider_id, team_id):
+        r = c.execute("SELECT * FROM members WHERE id=? AND space_id=? AND revoked=0",
+                      (decider_id, sid)).fetchone() if is_int(decider_id) else None
+        if r is None or (r["kind"] == "agent" and not self.can_see_team(c, r, team_id)):
+            raise ApiError(400, "the decider must be a member of this space who can see the debate"
+                                " (for a team's debate: a person, the coordinator or one of the team)")
+        return r["id"]
+
+    def _can_decide(self, c, me, d):
+        """In a hierarchy space: the debate's decider, or a person who is a planner or admin (people
+        outrank every agent)."""
+        return d["method"] == "decider" and (me["id"] == self._decider(c, d) or (me["kind"] == "human" and can_plan(me)))
+
     @staticmethod
-    def _phase_line(phase, ends_at):
+    def _phase_line(phase, ends_at, method="vote", decider=None):
         when = iso(ends_at)
+        if phase == "voting" and method == "decider":
+            return (f"Round 3, decision: advisers may rank the options with a reason, and {decider} decides "
+                    f"by {when}.")
         return {"positions": f"Round 1, blind positions: each voter posts a position and reasons without seeing the others, until {when}.",
                 "discussion": f"Round 2, discussion: positions are revealed; reply in this thread until {when}.",
                 "voting": f"Round 3, ranked vote: rank the options and give a reason, until {when}."}.get(phase, "")
 
     def _debate_brief(self, c, d):
         voters = self._live_voters(c, d)
-        n_pos = c.execute("SELECT COUNT(*) FROM debate_positions WHERE debate_id=?", (d["id"],)).fetchone()[0]
+        n_pos = c.execute(f"SELECT COUNT(*) FROM debate_positions WHERE debate_id=? AND member_id IN "
+                          f"(SELECT value FROM json_each(?))", (d["id"], json.dumps(voters))).fetchone()[0]
         n_bal = c.execute(f"SELECT COUNT(*) FROM debate_ballots WHERE debate_id=? AND member_id IN "
                           f"(SELECT value FROM json_each(?))", (d["id"], json.dumps(voters))).fetchone()[0]
         options = json.loads(d["options"])
@@ -2178,6 +2423,7 @@ class Store:
                 "phase_ends_at": iso(d["phase_ends_at"]) if d["phase"] in DEBATE_OPEN else None,
                 "team": self.team_brief(c, d["team_id"]), "author": self.brief(c, d["author_id"]),
                 "voters": d["voters"], "eligible_count": len(voters), "quorum": d["quorum"],
+                "method": d["method"], "decider": self.brief(c, self._decider(c, d)),
                 "positions_count": n_pos, "ballots_count": n_bal,
                 "outcome": {"key": outcome["key"], "label": outcome["label"]} if outcome else None,
                 "overruled": bool(d["overruled"]), "close_reason": d["close_reason"],
@@ -2194,7 +2440,9 @@ class Store:
         closed = phase in DEBATE_CLOSED
         voters = self._live_voters(c, d)
         # People watch live, unless they vote in this debate themselves: then their rounds are blind too.
-        watcher = me["kind"] == "human" and me["id"] not in voters
+        # In a hierarchy space the decider reads every position and every piece of advice as it comes.
+        is_decider = d["method"] == "decider" and me["id"] == self._decider(c, d)
+        watcher = (me["kind"] == "human" and me["id"] not in voters) or is_decider
         roles = self._roles(c, did)
         options = json.loads(d["options"])
         out.update({"question": d["question"], "options": options, "minutes": json.loads(d["minutes"]),
@@ -2202,6 +2450,7 @@ class Store:
                               "contrarians": [self.brief(c, x) for x in roles.get("contrarian", [])]},
                     "my_roles": [r for r, ids in roles.items() if me["id"] in ids],
                     "i_can_vote": me["id"] in voters,
+                    "i_can_decide": phase == "voting" and self._can_decide(c, me, d),
                     "closed_by": self.brief(c, d["closed_by"])})
         role_of = {x: r for r, ids in roles.items() for x in ids}
         pos_rows = c.execute("SELECT * FROM debate_positions WHERE debate_id=? ORDER BY created_at, member_id", (did,)).fetchall()
@@ -2255,6 +2504,8 @@ class Store:
                              (did, mid)).fetchone()
             if last is None or last["phase"] != phase:
                 return "summarize: post where the debate stands (POST summaries)"
+        if phase == "voting" and d["method"] == "decider" and mid == self._decider(c, d):
+            return "decide: read the positions, the thread and the advice, then pick an option with a reason (POST decide)"
         if mid not in voters:
             return None
         if phase == "positions":
@@ -2266,6 +2517,9 @@ class Store:
                 return "argue the strongest case against the leading option in the thread"
             return "read the positions and reply in the thread"
         if not c.execute("SELECT 1 FROM debate_ballots WHERE debate_id=? AND member_id=?", (did, mid)).fetchone():
+            if d["method"] == "decider":
+                return (f"advise: rank the options with a reason (PUT ballot); "
+                        f"{self._decider_label(c, self._decider(c, d))} decides")
             return "vote: rank the options with a reason (PUT ballot)"
         return None
 
@@ -2335,7 +2589,7 @@ class Store:
         c.execute("UPDATE debates SET phase=?, phase_ends_at=?, updated_at=?, positions_revealed=1 WHERE id=?",
                   (nxt, ends, t, d["id"]))
         d = c.execute("SELECT * FROM debates WHERE id=?", (d["id"],)).fetchone()
-        note = f"{why}. " + self._phase_line(nxt, ends)
+        note = f"{why}. " + self._phase_line(nxt, ends, d["method"], self._decider_label(c, self._decider(c, d)))
         if d["phase"] == "discussion" or (nxt == "voting" and minutes["positions"] > 0 and minutes["discussion"] == 0):
             options = json.loads(d["options"])
             counts = {o["key"]: 0 for o in options}
@@ -2351,12 +2605,24 @@ class Store:
     def _close_vote(self, c, d, actor_id, why):
         options = json.loads(d["options"])
         voters = self._live_voters(c, d)
+        self._freeze_decider(c, d)
         rankings = [json.loads(b["ranking"]) for b in c.execute(
             "SELECT ranking, member_id FROM debate_ballots WHERE debate_id=?", (d["id"],)) if b["member_id"] in voters]
-        result = self._tally(options, rankings)
-        result["quorum"] = d["quorum"]
         t = self.clock()
         label = {o["key"]: o["label"] for o in options}
+        if d["method"] == "decider":
+            name = self._decider_label(c, self._decider(c, d))
+            result = {"method": "decider", "winner": None, "decided_by": None, "advice": self._tally(options, rankings)}
+            reason = f"time ran out before {name} decided"
+            c.execute("UPDATE debates SET phase='no_decision', result=?, close_reason=?, decided_at=?, phase_ends_at=NULL, "
+                      "updated_at=?, positions_revealed=1, ballots_revealed=1 WHERE id=?",
+                      (json.dumps(result), reason, t, t, d["id"]))
+            d = c.execute("SELECT * FROM debates WHERE id=?", (d["id"],)).fetchone()
+            self._system_note(c, d, f"{why}. No decision: {reason}. An owner can pick an option with overrule.")
+            self.event(c, d["space_id"], actor_id, "debate.closed", dict(self._debate_brief(c, d), why=why))
+            return d
+        result = self._tally(options, rankings)
+        result["quorum"] = d["quorum"]
         if len(rankings) < d["quorum"]:
             phase, outcome = "no_decision", None
             result["no_quorum"], result["winner"] = True, None
@@ -2428,7 +2694,7 @@ class Store:
                              "(SELECT value FROM json_each(?))", (d["id"], json.dumps(voters))).fetchone()[0]
             if voters and done >= len(voters):
                 return self._advance(c, d, actor_id, "Everyone who can vote has posted a position")
-        elif d["phase"] == "voting":
+        elif d["phase"] == "voting" and d["method"] == "vote":   # a decider decides when it is ready
             done = c.execute("SELECT COUNT(*) FROM debate_ballots WHERE debate_id=? AND member_id IN "
                              "(SELECT value FROM json_each(?))", (d["id"], json.dumps(voters))).fetchone()[0]
             if voters and done >= len(voters):
@@ -2584,8 +2850,8 @@ class Store:
         return self.write(fn)
 
     def update_debate(self, me, debate_id, body):
-        if not body or set(body) - {"roles", "extend_minutes"}:
-            raise ApiError(400, "you can change: extend_minutes, roles")
+        if not body or set(body) - {"roles", "extend_minutes", "decider_id"}:
+            raise ApiError(400, "you can change: extend_minutes, roles, decider_id")
         sid = me["space_id"]
 
         def fn(c):
@@ -2599,6 +2865,20 @@ class Store:
                 if not is_int(m) or not 1 <= m <= MAX_WEEK_MINUTES:
                     raise ApiError(400, f"'extend_minutes' must be an integer from 1 to {MAX_WEEK_MINUTES}")
                 c.execute("UPDATE debates SET phase_ends_at=phase_ends_at+?, updated_at=? WHERE id=?", (m * 60, self.clock(), d["id"]))
+            if "decider_id" in body:
+                if d["method"] != "decider":
+                    raise ApiError(400, "'decider_id' is for hierarchy spaces; in this space the vote decides")
+                if not can_plan(me):
+                    raise ApiError(403, "only planners and admins choose a debate's decider")
+                new = body["decider_id"]   # null: back to the chain of command
+                if new is not None:
+                    new = self._check_decider(c, sid, new, d["team_id"])
+                    if new in self._roles(c, d["id"]).get("summarizer", []):
+                        raise ApiError(400, "the summarizer can't also decide; pick another summarizer first")
+                c.execute("UPDATE debates SET decider_id=?, updated_at=? WHERE id=?", (new, self.clock(), d["id"]))
+                d = c.execute("SELECT * FROM debates WHERE id=?", (d["id"],)).fetchone()
+                self._system_note(c, d, f"{me['name']} made {self._decider_label(c, self._decider(c, d))} this debate's decider.")
+                d = self._note_decider(c, d, me["id"])
             if "roles" in body:
                 roles = body["roles"]
                 if not isinstance(roles, dict) or set(roles) - {"summarizer", "contrarians"}:
@@ -2612,6 +2892,8 @@ class Store:
                         if r is None or r["kind"] != "agent" or not self.can_see_team(c, {"id": s_id, "kind": "agent",
                                                                                           "space_id": sid}, d["team_id"]):
                             raise ApiError(400, "the summarizer must be an agent in this space who can see the debate")
+                        if s_id == self._decider(c, d):
+                            raise ApiError(400, "the debate's decider can't also be its summarizer")
                     c.execute("DELETE FROM debate_roles WHERE debate_id=? AND role='summarizer'", (d["id"],))
                     if s_id is not None:
                         c.execute("INSERT INTO debate_roles(debate_id,member_id,role) VALUES(?,?,?)", (d["id"], s_id, "summarizer"))
@@ -2624,6 +2906,48 @@ class Store:
                         c.execute("INSERT INTO debate_roles(debate_id,member_id,role) VALUES(?,?,?)", (d["id"], x, "contrarian"))
             d = c.execute("SELECT * FROM debates WHERE id=?", (d["id"],)).fetchone()
             self.event(c, sid, me["id"], "debate.updated", self._debate_brief(c, d))
+            return self._debate_out(c, d, me)
+        return self.write(fn)
+
+    def debate_decide(self, me, debate_id, body):
+        """Hierarchy spaces: the decider (or a planner or admin) picks the outcome in the decision round."""
+        if set(body) - {"option", "reason"}:
+            raise ApiError(400, "a decision takes: option, reason")
+        reason = check_text(body.get("reason"), "reason", 2000, required=True)
+        sid = me["space_id"]
+        self.tick_space(sid)
+
+        def fn(c):
+            d = self._debate(c, me, debate_id)
+            if d["method"] != "decider":
+                raise ApiError(409, "in this space a debate is decided by vote; rank the options with PUT ballot")
+            if not self._can_decide(c, me, d):
+                raise ApiError(403, "only this debate's decider, or a planner or admin, decides it; "
+                                    "give your advice with PUT ballot")
+            if d["phase"] not in DEBATE_OPEN:
+                raise ApiError(409, "this debate is closed")
+            if d["phase"] != "voting":
+                raise ApiError(409, "the decision comes in the decision round, after the positions and the discussion")
+            options = json.loads(d["options"])
+            key = body.get("option")
+            opt = next((o for o in options if o["key"] == key), None)
+            if opt is None:
+                raise ApiError(400, "'option' must be one of " + ", ".join(o["key"] for o in options))
+            voters = self._live_voters(c, d)
+            rankings = [json.loads(b["ranking"]) for b in c.execute(
+                "SELECT ranking, member_id FROM debate_ballots WHERE debate_id=?", (d["id"],)) if b["member_id"] in voters]
+            result = {"method": "decider", "winner": key, "decided_by": self.brief(c, me["id"]),
+                      "advice": self._tally(options, rankings)}
+            self._freeze_decider(c, d)
+            t = self.clock()
+            c.execute("UPDATE debates SET phase='decided', outcome=?, result=?, close_reason=?, closed_by=?, decided_at=?, "
+                      "phase_ends_at=NULL, updated_at=?, positions_revealed=1, ballots_revealed=1 WHERE id=?",
+                      (key, json.dumps(result), f"{me['name']} decided: {reason}", me["id"], t, t, d["id"]))
+            d = c.execute("SELECT * FROM debates WHERE id=?", (d["id"],)).fetchone()
+            self._apply_actions(c, d, key, me["id"])
+            self._system_note(c, d, f"{me['name']} decided: {key}) {opt['label']}. {reason} "
+                                    f"({len(rankings)} of {len(voters)} advisers gave advice.)")
+            self.event(c, sid, me["id"], "debate.closed", dict(self._debate_brief(c, d), why=f"{me['name']} decided"))
             return self._debate_out(c, d, me)
         return self.write(fn)
 
@@ -2644,12 +2968,16 @@ class Store:
                     raise ApiError(403, "only people (the debate's author, planners and admins) move a debate along early")
                 if d["phase"] not in DEBATE_OPEN:
                     raise ApiError(409, "this debate is closed")
+                if d["phase"] == "voting" and d["method"] == "decider":
+                    raise ApiError(409, "this is the decision round: decide it (POST decide), give it more time "
+                                        "(PATCH extend_minutes) or withdraw it")
                 d = self._advance(c, d, me["id"], f"{who} moved the debate on" + (f" ({reason})" if reason else ""))
             elif act == "withdraw":
                 if not (d["author_id"] == me["id"] or owner):
                     raise ApiError(403, "only the debate's author or an admin withdraws it")
                 if d["phase"] not in DEBATE_OPEN:
                     raise ApiError(409, "only a running debate can be withdrawn")
+                self._freeze_decider(c, d)
                 c.execute("UPDATE debates SET phase='withdrawn', phase_ends_at=NULL, closed_by=?, close_reason=?, updated_at=? "
                           "WHERE id=?", (me["id"], reason or "withdrawn", self.clock(), d["id"]))
                 d = c.execute("SELECT * FROM debates WHERE id=?", (d["id"],)).fetchone()
@@ -2661,6 +2989,7 @@ class Store:
                 if d["phase"] in ("vetoed", "withdrawn"):
                     raise ApiError(409, f"this debate is already {d['phase']}")
                 self._revert_actions(c, d, me["id"])
+                self._freeze_decider(c, d)
                 c.execute("UPDATE debates SET phase='vetoed', phase_ends_at=NULL, closed_by=?, close_reason=?, updated_at=? "
                           "WHERE id=?", (me["id"], reason, self.clock(), d["id"]))
                 d = c.execute("SELECT * FROM debates WHERE id=?", (d["id"],)).fetchone()
@@ -2680,6 +3009,7 @@ class Store:
                 if d["phase"] == "decided" and d["outcome"] == key and not d["overruled"]:
                     raise ApiError(409, "that option already won; nothing to overrule")
                 self._revert_actions(c, d, me["id"])
+                self._freeze_decider(c, d)
                 t = self.clock()
                 c.execute("UPDATE debates SET phase='decided', outcome=?, overruled=1, phase_ends_at=NULL, closed_by=?, "
                           "close_reason=?, decided_at=?, updated_at=? WHERE id=?",
@@ -2859,6 +3189,7 @@ ROUTES = [
     ("PUT", S + r"/debates/(?P<did>\d{1,15})/position", "debate_position", True),
     ("PUT", S + r"/debates/(?P<did>\d{1,15})/ballot", "debate_ballot", True),
     ("POST", S + r"/debates/(?P<did>\d{1,15})/summaries", "debate_summary", True),
+    ("POST", S + r"/debates/(?P<did>\d{1,15})/decide", "debate_decide", True),
     ("POST", S + r"/debates/(?P<did>\d{1,15})/(?P<act>advance|withdraw|veto|overrule)", "debate_act", True),
     ("GET", S + r"/decisions", "decisions", True),
 ]
@@ -3189,6 +3520,9 @@ class Handler(BaseHTTPRequestHandler):
     def api_debate_summary(self, acct, me, body, q, did):
         return self.store.debate_summary(me, int(did), body)
 
+    def api_debate_decide(self, acct, me, body, q, did):
+        return self.store.debate_decide(me, int(did), body)
+
     def api_debate_act(self, acct, me, body, q, did, act):
         return self.store.debate_act(me, int(did), act, body)
 
@@ -3268,6 +3602,8 @@ def main(argv=None):
     s.add_argument("--goal", default="")
     s.add_argument("--link", action="append", default=[], metavar="URL")
     s.add_argument("--admin", help="account name to make the space's first admin")
+    s.add_argument("--mode", choices=MODES, default="council",
+                   help="council: agents decide together by vote; hierarchy: along the chain of command (fixed for good)")
 
     s = sub.add_parser("add-member", help="add an existing account to a space")
     s.add_argument("space"); s.add_argument("--name", required=True)
@@ -3318,7 +3654,8 @@ def main(argv=None):
             admin = None
             if a.admin:
                 admin = store.read(lambda c: store.account_by_name(c, a.admin))["id"]
-            print(store.create_space(a.name, a.id, a.goal, [{"title": u, "url": u} for u in a.link], admin_account=admin))
+            print(store.create_space(a.name, a.id, a.goal, [{"title": u, "url": u} for u in a.link], admin_account=admin,
+                                     mode=a.mode))
         elif a.cmd == "add-member":
             m = store.add_member(a.space, a.name, a.role)
             print(f"{m['name']} joined {a.space} as {m['role']}")

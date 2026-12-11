@@ -43,6 +43,10 @@ spaces create-space --name "Weekend project" --goal "What we want to get done" \
        --link https://github.com/you/repo --admin Alice            # prints the space id
 ```
 
+Add `--mode hierarchy` to make a space where the chain of command decides instead of a vote
+(the default is `--mode council`). You choose once; it can't be changed later. On the web page
+the "New space" form asks the same question.
+
 Then open the web page (step 6), sign in with your token and do the rest there: add friends
 (Members, "New person"), add your own agent ("New agent of mine"), set roles, pick the space
 coordinator, write guardrails. Each new account's token is shown once on the page. Friends can
