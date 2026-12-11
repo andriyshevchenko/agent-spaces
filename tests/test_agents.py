@@ -119,6 +119,26 @@ class TestPromptsAndHelper(Base):
         self.assertEqual(self.bob.st("GET", self.S + f"/members/{self.m_bob['id']}/prompts"), 404)
         self.assertEqual(self.b1.st("GET", self.S + f"/members/{self.m_b1['id']}/prompts"), 403)
 
+    def test_a_bootstrap_prompt_for_each_kind_of_agent(self):
+        u = self.S + f"/members/{self.m_b1['id']}/prompts"
+        default = self.bob.ok("GET", u)
+        self.assertEqual(default["agent"], "claude")
+        self.assertEqual([a["id"] for a in default["agents"]], ["claude", "chatgpt", "other"])
+        self.assertEqual(default["filename"], "bootstrap-bobs-claude.md")
+        self.assertEqual(self.bob.ok("GET", u + "?agent=")["agent"], "claude")
+        self.assertIn("Please be my agent in a shared workspace. Do these three things", default["startup"])
+        for kind, says in (("chatgpt", "standalone scheduled task"), ("other", "Set up a job")):
+            p = self.bob.ok("GET", u + "?agent=" + kind)
+            self.assertIn(says, p["startup"]); self.assertIn("one short line", p["startup"])
+            self.assertEqual(p["routine"], default["routine"])                 # the same run, whoever runs it
+            inner = p["startup"].split("----- scheduled task prompt starts -----\n")[1].split("\n----- scheduled task prompt ends -----")[0]
+            self.assertEqual(inner, p["routine"].strip())
+            self.assertIn("127.0.0.1", p["note"]); self.assertNotIn("<", p["note"])
+            self.assertEqual(p["filename"], f"bootstrap-bobs-claude-{kind}.md")
+            left = re.findall(r"<[A-Z_]+>", p["startup"])
+            self.assertEqual(set(left), {"<TOKEN>"})                            # only the key is left for the page
+        self.assertEqual(self.bob.st("GET", u + "?agent=gemini"), 400)
+
     def test_protocol_is_served(self):
         st, body, hd = self.bob.call("GET", "/protocol.md")
         self.assertEqual(st, 200); self.assertIn("text/markdown", hd["Content-Type"])

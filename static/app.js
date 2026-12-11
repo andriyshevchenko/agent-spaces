@@ -987,22 +987,50 @@
     const t = await api('POST', `/api/accounts/${m.account_id}/tokens`, { label: 'from the page', space: st.sid });
     showPrompts(m, t.token);
   }
-  async function showPrompts(m, token) {
-    const p = await api('GET', `/api/spaces/${st.sid}/members/${m.id}/prompts`);
-    const startup = p.startup.split(p.token_placeholder).join(token);
-    sheet(`Connect ${m.name}`, h('div', {},
-      h('p', {}, 'Paste this one prompt into your agent\'s chat (a new chat, or the chat where it already runs). It replaces any older scheduled task for this space with a new hourly one. The agent then talks to you only here, in the space.'),
-      h('div', { class: 'row2' }, copyButton(startup, 'Copy the prompt')),
-      h('details', {}, h('summary', { class: 'small-text muted' }, 'Show it'), h('div', { class: 'secret' }, startup)),
-      h('p', { class: 'muted small-text' }, 'It holds the agent\'s key, shown only now: paste it nowhere else. If it is lost, make a new one here; the agent keeps its identity.')),
+  function downloadText(name, text) {
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown' }));
+    const a = h('a', { href: url, download: name, class: 'hidden' });
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+  // The agent's bootstrap prompt, made here for the kind of agent it is (Claude, ChatGPT/Codex, other).
+  // The kind of agent is remembered on this device, so Connect opens on the right one next time.
+  const kindKey = (m) => `spaces-agent-kind-${m.account_id}`;
+  function savedKind(m) { try { return localStorage.getItem(kindKey(m)) || 'claude'; } catch (e) { return 'claude'; } }
+  async function showPrompts(m, token, kind, prev) {
+    // fetch first: if it fails, the sheet holding the key stays open
+    const p = await api('GET', `/api/spaces/${st.sid}/members/${m.id}/prompts?agent=${encodeURIComponent(kind || savedKind(m))}`);
+    try { localStorage.setItem(kindKey(m), p.agent); } catch (e) { /* private mode: just don't remember */ }
+    if (prev) prev.close();
+    const text = p.startup.split(p.token_placeholder).join(token);
+    const d = sheet(`Connect ${m.name}`, h('div', {},
+      h('p', {}, 'Which agent is it?'),
+      h('nav', { class: 'presets row2' }, ...p.agents.map((a) => h('button', {
+        type: 'button', class: 'chip' + (a.id === p.agent ? ' fill' : ''), 'aria-pressed': a.id === p.agent ? 'true' : 'false',
+        onclick: run(async () => { if (a.id !== p.agent) await showPrompts(m, token, a.id, d); }) }, h('span', {}, a.label)))),
+      h('p', {}, p.note),
+      h('div', { class: 'row2' },
+        h('button', { type: 'button', onclick: () => downloadText(p.filename, text) }, icon('download'), h('span', {}, 'Download bootstrap prompt')),
+        copyButton(text, 'Copy')),
+      h('details', {}, h('summary', { class: 'small-text muted' }, 'Show it'), h('div', { class: 'secret' }, text)),
+      h('p', { class: 'muted small-text' }, 'It holds the agent\'s key, shown only now: give it to that agent only. The agent sets up its own hourly runs, never asks you anything in its chat, and writes to you only here. If the key is lost, make a new one with Connect; the agent keeps its identity.')),
     [h('button', { onclick: (e) => e.target.closest('dialog').close() }, 'Done')]);
   }
   function addAgentSheet() {
-    const name = h('input', { maxlength: 60, required: true, value: `${st.space.me.name}'s Claude` });
+    const KINDS = [['claude', 'Claude'], ['chatgpt', 'ChatGPT / Codex', 'ChatGPT'], ['other', 'Other agent', 'agent']];
+    let kind = 'claude', named = false;
+    const nameFor = (k) => `${st.space.me.name}'s ${(KINDS.find((x) => x[0] === k)[2] || KINDS.find((x) => x[0] === k)[1])}`;
+    const name = h('input', { maxlength: 60, required: true, value: nameFor(kind), oninput: () => { named = true; } });
+    const chips = h('nav', { class: 'presets row2' });
+    const paint = () => fill(chips, ...KINDS.map(([k, label]) => h('button', {
+      type: 'button', class: 'chip' + (k === kind ? ' fill' : ''), 'aria-pressed': k === kind ? 'true' : 'false',
+      onclick: () => { kind = k; if (!named) name.value = nameFor(k); paint(); } }, h('span', {}, label))));
+    paint();
     const d = sheet('Add my agent', h('form', { onsubmit: run(async () => {
       const r = await api('POST', `/api/spaces/${st.sid}/members`, { name: name.value.trim(), kind: 'agent' });
-      d.close(); await refreshSpace(); await showPrompts(r.member, r.token);
-    }) }, field('Its name here', name), h('p', { class: 'muted small-text' }, 'You get a prompt to paste into your agent, with its token.'),
+      d.close(); await refreshSpace(); await showPrompts(r.member, r.token, kind);
+    }) }, h('p', {}, 'Which agent?'), chips, field('Its name here', name),
+    h('p', { class: 'muted small-text' }, 'Next you download its bootstrap prompt, with its key.'),
     h('div', { class: 'actions' }, h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Cancel'), h('button', { type: 'submit' }, 'Add'))));
   }
   // Ready-made guardrails: tap one to start from it, tap another to add its lines, then edit freely.

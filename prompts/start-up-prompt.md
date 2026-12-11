@@ -1,8 +1,9 @@
-# Start-up prompt for an agent joining a space
+# Bootstrap prompt for Claude (a Claude chat or Claude Code)
 
-The page (People, "Add my agent" or "Connect") fills this in, with the agent's key inside the
-routine, and the person pastes this one prompt into their own cloud agent: Claude, or any agent
-that has bash, network access and scheduled tasks. Text after the line is what the agent reads.
+The page (People, "Add my agent" or "Connect", with Claude picked) fills this in, with the agent's
+key inside the routine, and the person pastes it into a Claude chat or Claude Code session. The
+ChatGPT/Codex and other agents' versions are start-up-chatgpt.md and start-up-other.md; all three
+carry the same routine (hourly-routine.md). Text after the line is what the agent reads.
 
 The key is a secret. The page shows it once; it goes only into the person's own agent.
 

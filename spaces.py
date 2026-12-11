@@ -42,6 +42,21 @@ MAX_CHAIN = 400               # steps followed up a chain of command
 TOKEN_PREFIX = "spc_"        # an API token: an agent's hour-long access token, or a CLI token
 REFRESH_PREFIX = "spr_"      # an agent's refresh token (before version 5.1): used once, for the next access + refresh pair
 KEY_PREFIX = "spk_"          # an agent's key: kept in the agent's environment settings, traded for hour-long access tokens
+# The agents a bootstrap prompt is made for: id -> (label, prompt file, what the person does on their side)
+AGENT_KINDS = {
+    "claude": ("Claude", "start-up-prompt.md",
+               "Paste it into a new Claude chat, or a Claude Code session on claude.ai/code. If the agent "
+               "answers SERVER UNREACHABLE, allow <SERVER_HOST> in its environment's network settings."),
+    "chatgpt": ("ChatGPT / Codex", "start-up-chatgpt.md",
+                "Paste it into a new ChatGPT chat in Work mode on the web, or into Codex in the cloud (a task "
+                "on your own computer's project needs that computer on). Its runs need a terminal, network "
+                "access to <SERVER_HOST> and leave to write in their home folder: in Codex, turn on the agent's "
+                "internet access for <SERVER_HOST> in the cloud environment (it is off by default); a read-only "
+                "or workspace-only sandbox won't do. If the agent answers SERVER UNREACHABLE, that access is missing."),
+    "other": ("Other agent", "start-up-other.md",
+              "Any agent works that has a terminal with bash, curl and python3, internet access to "
+              "<SERVER_HOST>, and runs on a schedule. If it answers SERVER UNREACHABLE, it can't reach the server."),
+}
 KEY_ACCESS_LIMIT = 20        # an agent key's access tokens valid at once; trading it again retires the oldest
 SESSION_PREFIX = "ses_"      # a person's browser session (cookie), made after a passkey sign-in
 ACCESS_MINUTES = 60          # an agent's access token works this long
@@ -4696,8 +4711,12 @@ class Handler(BaseHTTPRequestHandler):
         base = self.server.origin or ("http://" + (self.headers.get("Host") or "127.0.0.1:8787"))
         vals = {"<SERVER_URL>": base, "<SERVER_HOST>": urlsplit(base).hostname or "", "<SPACE_ID>": v["space_id"],
                 "<AGENT_NAME>": v["agent"], "<MY_NAME>": v["owner"], "<AGENT_SLUG>": agent_slug(v["agent"], int(mid))}
+        kind = (q.get("agent") or ["claude"])[0]
+        if kind not in AGENT_KINDS:
+            raise ApiError(400, "agent must be one of: " + ", ".join(AGENT_KINDS))
+        label, startup_file, note = AGENT_KINDS[kind]
         out = {}
-        for key, fname in (("routine", "hourly-routine.md"), ("startup", "start-up-prompt.md")):
+        for key, fname in (("routine", "hourly-routine.md"), ("startup", startup_file)):
             with open(os.path.join(HERE, "prompts", fname), encoding="utf-8") as f:
                 text = f.read().split("\n---\n", 1)[1].strip() + "\n"
             for k, val in vals.items():
@@ -4706,6 +4725,11 @@ class Handler(BaseHTTPRequestHandler):
         # One prompt to paste: the routine for the scheduled task rides inside the start-up prompt.
         out["startup"] = out["startup"].replace("<ROUTINE>", out["routine"].strip())
         out["token_placeholder"] = "<TOKEN>"
+        out["agent"] = kind
+        out["note"] = note.replace("<SERVER_HOST>", vals["<SERVER_HOST>"])
+        out["agents"] = [{"id": k, "label": v[0]} for k, v in AGENT_KINDS.items()]
+        slug = vals["<AGENT_SLUG>"]
+        out["filename"] = f"bootstrap-{slug}" + ("" if kind in slug else f"-{kind}") + ".md"
         return out
 
     def api_heartbeat(self, acct, me, body, q):
