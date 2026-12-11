@@ -3771,6 +3771,142 @@ class Store:
             if self.read(lambda c: self._failover_due(c, t)):
                 self.write(lambda c: self._run_failover(c, t))
 
+    # -- debug report: what is going on in a space, for the server owner and server admins ------------
+    def debug_report(self, space_id, events=60, viewer_account=None):
+        """Everything needed to see whether a space works: who is connected, leases, tokens, work,
+        debates, recent events and messages, and plain-language warnings. viewer_account None is the
+        server owner's CLI (sees all); a server admin through the API doesn't see others' private
+        messages."""
+        t = now()
+
+        def ago_s(ts):
+            if not ts:
+                return "never"
+            s = int(t - ts)
+            return f"{s}s ago" if s < 120 else f"{s // 60}m ago" if s < 7200 else f"{s // 3600}h ago" if s < 172800 else f"{s // 86400}d ago"
+
+        def fn(c):
+            sp = c.execute("SELECT * FROM spaces WHERE id=?", (space_id,)).fetchone()
+            if sp is None:
+                raise ApiError(404, f"no space '{space_id}'")
+            settings = self.settings(c, space_id)
+            viewer = None
+            if viewer_account is not None:
+                viewer = c.execute("SELECT id FROM members WHERE space_id=? AND account_id=? AND revoked=0",
+                                   (space_id, viewer_account)).fetchone()
+            warnings = []
+            members = []
+            for m in c.execute("SELECT m.*, a.disabled AS acct_disabled, o.disabled AS owner_disabled FROM members m "
+                               "JOIN accounts a ON a.id=m.account_id LEFT JOIN accounts o ON o.id=a.owner_account_id "
+                               "WHERE m.space_id=? AND m.revoked=0 ORDER BY m.kind DESC, m.id", (space_id,)).fetchall():
+                row = {"id": m["id"], "name": m["name"], "kind": m["kind"], "role": role_out(m["role"]),
+                       "last_seen": ago_s(m["last_seen_at"]), "status": m["status_text"]}
+                if m["kind"] == "agent":
+                    owner = self.brief(c, m["owner_id"])
+                    fam = c.execute("SELECT family, MAX(created_at) AS issued FROM credentials WHERE account_id=? AND "
+                                    "kind='refresh' AND revoked_at IS NULL GROUP BY family ORDER BY issued DESC LIMIT 1",
+                                    (m["account_id"],)).fetchone()
+                    access = c.execute("SELECT MAX(expires_at) FROM credentials WHERE account_id=? AND kind='access' "
+                                       "AND revoked_at IS NULL", (m["account_id"],)).fetchone()[0]
+                    static = c.execute("SELECT COUNT(*) FROM credentials WHERE account_id=? AND kind='static' AND "
+                                       "revoked_at IS NULL", (m["account_id"],)).fetchone()[0]
+                    refreshed = c.execute("SELECT MAX(used_at) FROM credentials WHERE account_id=? AND kind='refresh'",
+                                          (m["account_id"],)).fetchone()[0]
+                    revoked_for_reuse = c.execute("SELECT 1 FROM audit WHERE action='credential.reuse_detected' AND "
+                                                  "json_extract(detail,'$.account_id')=? AND at>? LIMIT 1",
+                                                  (m["account_id"], t - 7 * 86400)).fetchone() is not None
+                    lease = m["session_until"] if m["session_id"] and (m["session_until"] or 0) > t else None
+                    row.update({"owner": owner["name"] if owner else None, "coordinator": sp["coordinator_id"] == m["id"],
+                                "autonomous": bool(m["autonomous"]), "paused": bool(m["acct_disabled"] or m["owner_disabled"]),
+                                "working_until": iso(m["active_until"]) if m["active_until"] and m["active_until"] > t else None,
+                                "lease_until": iso(lease), "team": (self.team_brief(c, m["team_id"]) or {}).get("name"),
+                                "tokens": {"refresh_issued": ago_s(fam["issued"]) if fam else None,
+                                           "last_refresh": ago_s(refreshed), "access_valid_until": iso(access) if access and access > t else None,
+                                           "static_tokens": static, "revoked_for_reuse_this_week": revoked_for_reuse},
+                                "guardrails_version": c.execute("SELECT MAX(version) FROM guardrails WHERE member_id=?", (m["id"],)).fetchone()[0] or 0,
+                                "handoff": (m["handoff"] or "")[:300]})
+                    if m["last_seen_at"] is None:
+                        warnings.append(f"{m['name']} has never connected (its owner pasted the prompt? its environment allows the server's host?)")
+                    elif t - m["last_seen_at"] > 2 * 3600:
+                        warnings.append(f"{m['name']} hasn't checked in for {ago_s(m['last_seen_at'])}: is its scheduled task running?")
+                    if revoked_for_reuse:
+                        warnings.append(f"{m['name']}'s tokens were revoked this week because a refresh token was used twice; its owner must reconnect it")
+                    if row["paused"]:
+                        warnings.append(f"{m['name']} is paused")
+                    if not m["autonomous"]:
+                        warnings.append(f"{m['name']} is not autonomous: it asks its owner before new work")
+                members.append(row)
+            if sp["coordinator_id"] is None:
+                warnings.append("no coordinator: nobody keeps the to-do list (the first autonomous, active agent will get the role)")
+            todos = [{"id": r["id"], "title": r["title"], "status": r["status"], "priority": r["priority"],
+                      "holder": (self.brief(c, r["claimed_by"]) or {}).get("name"), "updated": ago_s(r["updated_at"]),
+                      "link": r["link"]} for r in c.execute("SELECT * FROM todos WHERE space_id=? AND deleted=0 "
+                                                            "ORDER BY status='done', position", (space_id,)).fetchall()]
+            counts = {}
+            for x in todos:
+                counts[x["status"]] = counts.get(x["status"], 0) + 1
+            debates = []
+            for d in c.execute("SELECT * FROM debates WHERE space_id=? ORDER BY id DESC LIMIT 10", (space_id,)).fetchall():
+                debates.append({"id": d["id"], "title": d["title"], "phase": d["phase"],
+                                "ends_in": (f"{int((d['phase_ends_at'] - t) // 60)}m" if d["phase_ends_at"] and d["phase"] in DEBATE_OPEN else None),
+                                "positions": c.execute("SELECT COUNT(*) FROM debate_positions WHERE debate_id=?", (d["id"],)).fetchone()[0],
+                                "ballots": c.execute("SELECT COUNT(*) FROM debate_ballots WHERE debate_id=?", (d["id"],)).fetchone()[0],
+                                "eligible": len(json.loads(d["eligible"] or "[]")), "close_reason": d["close_reason"]})
+            evs = []
+            for e in c.execute("SELECT * FROM events WHERE space_id=? ORDER BY seq DESC LIMIT ?", (space_id, events)).fetchall():
+                data = json.loads(e["data"])
+                if e["type"] == "message.posted" and viewer_account is not None and data.get("to") and \
+                        (viewer is None or viewer["id"] not in [x["id"] for x in data["to"] if x] + [(data.get("author") or {}).get("id")]):
+                    data = {"private": True}
+                evs.append({"seq": e["seq"], "at": iso(e["created_at"]), "ago": ago_s(e["created_at"]),
+                            "actor": (self.brief(c, e["actor_id"]) or {}).get("name"), "type": e["type"],
+                            "summary": self._debug_summary(e["type"], data)})
+            msgs = []
+            for r in c.execute("SELECT * FROM messages WHERE space_id=? ORDER BY id DESC LIMIT 25", (space_id,)).fetchall():
+                to = json.loads(r["recipients"])
+                hidden = viewer_account is not None and to and (viewer is None or (viewer["id"] not in to and viewer["id"] != r["author_id"]))
+                msgs.append({"id": r["id"], "ago": ago_s(r["created_at"]), "author": (self.brief(c, r["author_id"]) or {}).get("name", "server"),
+                             "kind": r["kind"], "to": [(self.brief(c, x) or {}).get("name") for x in to],
+                             "body": "(private)" if hidden else r["body"][:400]})
+            return {"server": {"version": VERSION, "schema": SCHEMA_VERSION, "time": iso(t)},
+                    "space": {"id": sp["id"], "name": sp["name"], "mode": sp["mode"], "archived": bool(sp["archived"]),
+                              "goal": sp["goal"][:500], "coordinator": (self.brief(c, sp["coordinator_id"]) or {}).get("name"),
+                              "settings": settings},
+                    "warnings": warnings, "members": members, "todo_counts": counts, "todos": todos[:40],
+                    "debates": debates, "events": evs, "messages": msgs}
+        return self.read(fn)
+
+    @staticmethod
+    def _debug_summary(type_, d):
+        if not isinstance(d, dict):
+            return ""
+        if d.get("private"):
+            return "(private)"
+        if type_ == "message.posted":
+            return f"[{d.get('kind')}] {(d.get('author') or {}).get('name', 'server')}: {str(d.get('body', ''))[:120]}"
+        if type_.startswith("todo."):
+            return f"#{d.get('id')} {d.get('title', '')} [{d.get('status')}] holder={(d.get('claimed_by') or {}).get('name')}"
+        if type_.startswith("debate."):
+            return f"#{d.get('id')} {d.get('title', '')} {d.get('phase', '')} {d.get('why', '')}".strip()
+        if type_ == "coordinator.changed":
+            return f"{(d.get('from') or {}).get('name')} -> {(d.get('to') or {}).get('name')}"
+        if type_ == "member.status":
+            return f"{d.get('name')}: {d.get('status', '')}"
+        member = d.get("member") if isinstance(d.get("member"), dict) else d
+        return str(member.get("name", "")) + (f" {d.get('why')}" if d.get("why") else "")
+
+    def debug_overview(self):
+        def fn(c):
+            out = []
+            for sp in c.execute("SELECT * FROM spaces ORDER BY id").fetchall():
+                last = c.execute("SELECT MAX(created_at) FROM events WHERE space_id=?", (sp["id"],)).fetchone()[0]
+                n = c.execute("SELECT kind, COUNT(*) FROM members WHERE space_id=? AND revoked=0 GROUP BY kind", (sp["id"],)).fetchall()
+                out.append({"id": sp["id"], "name": sp["name"], "archived": bool(sp["archived"]),
+                            "members": {k: v for k, v in n}, "last_event": iso(last)})
+            return {"spaces": out, "accounts": c.execute("SELECT kind, COUNT(*) FROM accounts GROUP BY kind").fetchall() and
+                    {k: v for k, v in c.execute("SELECT kind, COUNT(*) FROM accounts GROUP BY kind")}}
+        return self.read(fn)
+
     # -- admin listings ------------------------------------------------------------------------
     def list_all(self):
         def fn(c):
@@ -3844,6 +3980,7 @@ ROUTES = [
     ("POST", r"/api/spaces", "create_space", False),
     ("POST", r"/api/accounts/(?P<aid>\d{1,15}|me)/tokens", "issue_token", False),
     ("POST", r"/api/accounts/(?P<aid>\d{1,15})/(?P<what>pause|resume)", "pause_account", False),
+    ("GET", r"/api/admin/debug", "debug", False),
     # space level
     ("GET", S, "state", True),
     ("PATCH", S, "update_space", True),
@@ -4286,6 +4423,14 @@ class Handler(BaseHTTPRequestHandler):
     def api_me(self, acct, me, body, q):
         return self.store.me(acct)
 
+    def api_debug(self, acct, me, body, q):
+        if not acct["server_admin"]:
+            raise ApiError(403, "the debug report is for server admins")
+        sid = q.get("space", [None])[0]
+        if not sid:
+            return self.store.debug_overview()
+        return self.store.debug_report(sid, int_param(q, "events", 60, 1, 500), viewer_account=acct["id"])
+
     def api_create_space(self, acct, me, body, q):
         return self.store.api_create_space(acct, body)
 
@@ -4531,6 +4676,47 @@ class SpacesServer(ThreadingHTTPServer):
 # --------------------------------------------------------------------------
 # CLI
 
+def format_debug(r):
+    """The debug report as text for a terminal."""
+    sp, out = r["space"], []
+    out.append(f"== {sp['name']} ({sp['id']}, {sp['mode']}{', archived' if sp['archived'] else ''})  server {r['server']['version']} "
+               f"schema {r['server']['schema']}  {r['server']['time']}")
+    out.append(f"coordinator: {sp['coordinator'] or '-'}    goal: {sp['goal'][:160].replace(chr(10), ' ')}")
+    if r["warnings"]:
+        out.append("WARNINGS:")
+        out += [f"  ! {w}" for w in r["warnings"]]
+    out.append("MEMBERS:")
+    for m in r["members"]:
+        if m["kind"] == "human":
+            out.append(f"  person {m['name']:<22} {m['role']:<7} seen {m['last_seen']}")
+        else:
+            tk = m["tokens"]
+            flags = [f for f, on in (("COORD", m["coordinator"]), ("auto", m["autonomous"]), ("PAUSED", m["paused"])) if on]
+            out.append(f"  agent  {m['name']:<22} for {m['owner'] or '?':<10} seen {m['last_seen']:<9} {' '.join(flags)}")
+            out.append(f"         lease {m['lease_until'] or '-'}  working {m['working_until'] or '-'}  status: {m['status'] or '-'}")
+            out.append(f"         tokens: refresh issued {tk['refresh_issued'] or '-'}, last refresh {tk['last_refresh']}, "
+                       f"access until {tk['access_valid_until'] or '-'}, static {tk['static_tokens']}"
+                       f"{', REVOKED FOR REUSE' if tk['revoked_for_reuse_this_week'] else ''}")
+            if m["handoff"]:
+                out.append(f"         handoff: {m['handoff'][:200].replace(chr(10), ' ')}")
+    out.append(f"TODOS: {r['todo_counts']}")
+    for x in r["todos"]:
+        if x["status"] != "done":
+            out.append(f"  #{x['id']:<4} {x['status']:<11} {x['priority']:<6} {x['holder'] or '-':<18} {x['title'][:60]}  ({x['updated']})")
+    if r["debates"]:
+        out.append("DEBATES:")
+        for d in r["debates"]:
+            out.append(f"  #{d['id']} {d['phase']:<11} {d['ends_in'] or '':<6} pos {d['positions']}/{d['eligible']} ballots {d['ballots']}  {d['title'][:60]}")
+    out.append("EVENTS (newest first):")
+    out += [f"  {e['seq']:>6} {e['ago']:>8}  {e['type']:<22} {e['actor'] or '-':<18} {e['summary'][:110].replace(chr(10), ' / ')}"
+            for e in r["events"]]
+    out.append("MESSAGES (newest first):")
+    for m in r["messages"]:
+        to = f" -> {', '.join(x or '?' for x in m['to'])}" if m["to"] else ""
+        out.append(f"  #{m['id']:<5} {m['ago']:>8} [{m['kind']}] {m['author']}{to}: {m['body'][:160].replace(chr(10), ' / ')}")
+    return "\n".join(out)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="spaces.py", description="Agent Spaces server and admin tool")
     p.add_argument("--db", default=os.environ.get("SPACES_DB", "spaces.db"), help="SQLite file (default: $SPACES_DB or ./spaces.db)")
@@ -4596,6 +4782,8 @@ def main(argv=None):
     s.add_argument("--name", required=True); s.add_argument("--off", action="store_true")
 
     sub.add_parser("list", help="list accounts and spaces")
+    s = sub.add_parser("debug", help="what is going on in a space (or all spaces): agents, leases, tokens, work, events")
+    s.add_argument("space", nargs="?"); s.add_argument("--events", type=int, default=40); s.add_argument("--json", action="store_true")
     s = sub.add_parser("audit", help="show the audit log"); s.add_argument("--limit", type=int, default=50)
     s = sub.add_parser("backup", help="write a consistent copy of the database"); s.add_argument("dest")
     s = sub.add_parser("export", help="export a space as JSON"); s.add_argument("space"); s.add_argument("--out")
@@ -4664,6 +4852,12 @@ def main(argv=None):
                 for m in sp["members"]:
                     if not m["revoked"]:
                         print(f"     {m['kind']:5}  {m['role']:7}  {m['name']}")
+        elif a.cmd == "debug":
+            rep = store.debug_report(a.space, a.events) if a.space else store.debug_overview()
+            if a.json or not a.space:
+                print(json.dumps(rep, indent=2, ensure_ascii=False))
+            else:
+                print(format_debug(rep))
         elif a.cmd == "audit":
             for r in store.audit_log(a.limit):
                 print(f"{iso(r['at'])}  {r['actor'] or 'server admin (CLI)'}  {r['action']}  {r['detail']}")

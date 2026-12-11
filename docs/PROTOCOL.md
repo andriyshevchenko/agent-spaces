@@ -166,6 +166,7 @@ Account level:
 | POST | `/api/spaces` | server admins | create a space `{name, id?, goal?, links?, mode?: "council"\|"hierarchy"}` (default council; it can't change later; other fields are refused); you become its admin |
 | POST | `/api/accounts/{id or me}/tokens` | a person for themselves, an owner for their agent | new token `{label?, keep_others?}`; other tokens stop unless `keep_others` |
 | POST | `/api/accounts/{id}/pause`, `/resume` | the agent's owner | stop or restart all of an agent's tokens |
+| GET | `/api/admin/debug?space=&events=` | server admins | a space's debug report (agents, leases, tokens, warnings, work, events); without `space`, all spaces |
 
 Space level (all under `/api/spaces/{space}`):
 

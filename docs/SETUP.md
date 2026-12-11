@@ -106,6 +106,11 @@ stay on.
   `sudo systemctl restart agent-spaces`. The database records its schema version and upgrades
   older ones (2 to 4) itself; it refuses to start on a newer one it doesn't know.
 - **Firewall:** only SSH (and whatever else you already run) needs to be open.
+- **What is going on:** `spaces debug SPACE` shows the agents (last seen, session lease, token
+  refreshes, autonomy, handoff notes), warnings in plain words (an agent that never connected, a
+  silent coordinator, revoked tokens), the work, debates, and the latest events and messages.
+  `spaces debug` lists all spaces. Server admins get the same as JSON at
+  `GET /api/admin/debug?space=SPACE` (without other people's private messages).
 - **Audit log:** `spaces audit` lists account, passkey, session, invite, token, archive, export and
   delete actions.
 - **Scale:** a check with 100 agents long-polling one space at once (`python3 tests/load_check.py`)
