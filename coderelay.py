@@ -20,6 +20,7 @@ import urllib.request
 
 GITHUB_WEB = os.environ.get("SPACES_GITHUB_WEB", "https://github.com")      # tests point these at fakes
 GITHUB_API = os.environ.get("SPACES_GITHUB_API", "https://api.github.com")
+GITHUB_OAUTH = os.environ.get("SPACES_GITHUB_OAUTH", "https://github.com")   # where a sign-in code becomes a token
 MAX_PATCH = 2 * 1024 * 1024
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
 FETCH_EVERY = 30                   # seconds: a mirror is fetched at most this often for downloads
@@ -103,9 +104,10 @@ def remote_url(repo):
 
 
 def api(method, path, token, body=None, timeout=30):
+    auth = {} if token is None else {"Authorization": "Bearer " + (token[4:] if token.startswith("jwt:") else token)}
     req = urllib.request.Request(GITHUB_API + path, method=method,
                                  data=json.dumps(body).encode() if body is not None else None,
-                                 headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                                 headers={**auth, "Accept": "application/vnd.github+json",
                                           "User-Agent": "agent-spaces", "X-GitHub-Api-Version": "2022-11-28",
                                           **({"Content-Type": "application/json"} if body is not None else {})})
     try:
@@ -270,3 +272,117 @@ def open_pr(repo, token, base, branch, title, body):
         msg = (d or {}).get("message") if isinstance(d, dict) else None
         raise RelayError(502, f"GitHub didn't open the pull request ({st}{': ' + msg if msg else ''})")
     return {"number": d["number"], "url": d["html_url"]}
+
+
+# -- the server's GitHub App: no tokens to copy ---------------------------------------------------
+# The server admin creates the app once from a manifest (GitHub shows a filled-in page: one click);
+# each space owner installs it on a repository (one click). The server then asks GitHub for
+# short-lived installation tokens whenever it needs one.
+
+_inst_tokens = {}          # installation id -> (token, expires at)
+_inst_guard = threading.Lock()
+
+
+def manifest(origin, host):
+    name = ("Agent Spaces " + re.sub(r"[^A-Za-z0-9-]", "-", host.split(".")[0] if host.count(".") > 1 else host))[:34]
+    return {"name": name, "url": origin, "public": False, "redirect_url": origin + "/api/github/created",
+            "setup_url": origin + "/api/github/installed", "setup_on_update": True,
+            # GitHub signs the installer in on the way back, so the server can check who installed what
+            "request_oauth_on_install": True, "callback_urls": [origin + "/api/github/installed"],
+            "hook_attributes": {"url": origin + "/api/github/hook", "active": False},
+            "default_permissions": {"contents": "write", "pull_requests": "write", "metadata": "read"},
+            "default_events": [], "description": "Opens pull requests for the agents of an Agent Spaces server."}
+
+
+def app_jwt(app_id, pem):
+    import time
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+    b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=")
+    now = int(time.time())
+    head = b64(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
+    body = b64(json.dumps({"iat": now - 60, "exp": now + 540, "iss": str(app_id)}).encode())
+    key = serialization.load_pem_private_key(pem.encode(), password=None)
+    sig = key.sign(head + b"." + body, padding.PKCS1v15(), hashes.SHA256())
+    return (head + b"." + body + b"." + b64(sig)).decode()
+
+
+def convert_manifest(code):
+    """GitHub's answer once the admin pressed Create: the app's id, slug and private key."""
+    if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", code):
+        raise RelayError(400, "bad code")
+    st, d = api("POST", f"/app-manifests/{code}/conversions", None, {})
+    if st != 201 or not isinstance(d, dict) or not d.get("pem"):
+        raise RelayError(502, f"GitHub didn't create the app ({st})")
+    if not d.get("client_id") or not d.get("client_secret"):
+        raise RelayError(502, "GitHub created the app without its sign-in details")
+    return {"app_id": d["id"], "slug": d["slug"], "pem": d["pem"], "html_url": d.get("html_url", ""),
+            "client_id": d["client_id"], "client_secret": d["client_secret"]}
+
+
+def user_installations(client_id, client_secret, code):
+    """The installations the person who just came back from GitHub can reach: their sign-in code is
+    traded for a user token (used once, then dropped)."""
+    if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", code):
+        raise RelayError(400, "GitHub sent no sign-in code: connect again from the space's settings")
+    req = urllib.request.Request(GITHUB_OAUTH + "/login/oauth/access_token", method="POST",
+                                 data=json.dumps({"client_id": client_id, "client_secret": client_secret, "code": code}).encode(),
+                                 headers={"Accept": "application/json", "Content-Type": "application/json", "User-Agent": "agent-spaces"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            tok = json.loads(r.read() or b"{}").get("access_token")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise RelayError(502, f"GitHub can't be reached: {e}")
+    if not tok:
+        raise RelayError(400, "GitHub didn't confirm who you are; connect again from the space's settings")
+    ids, page = set(), 1
+    while page <= 10:
+        st, d = api("GET", f"/user/installations?per_page=100&page={page}", tok)
+        if st != 200 or not isinstance(d, dict):
+            raise RelayError(502, f"GitHub didn't list your installations ({st})")
+        ids |= {i["id"] for i in d.get("installations", [])}
+        if len(d.get("installations", [])) < 100:
+            break
+        page += 1
+    return ids
+
+
+def installation(app_id, pem, inst_id):
+    st, d = api("GET", f"/app/installations/{int(inst_id)}", "jwt:" + app_jwt(app_id, pem))
+    if st != 200 or not isinstance(d, dict):
+        raise RelayError(400, "that installation isn't this server's GitHub App")
+    return d
+
+
+def installation_token(app_id, pem, inst_id, repo=None):
+    """A short-lived token for the installation, for just one repository when given."""
+    import time
+    key = (app_id, inst_id, repo)
+    with _inst_guard:
+        tok = _inst_tokens.get(key)
+        if tok and tok[1] - time.time() > 300:
+            return tok[0]
+    body = {"repositories": [repo.split("/", 1)[1]], "permissions": {"contents": "write", "pull_requests": "write",
+                                                                     "metadata": "read"}} if repo else {}
+    st, d = api("POST", f"/app/installations/{int(inst_id)}/access_tokens", "jwt:" + app_jwt(app_id, pem), body)
+    if st != 201 or not isinstance(d, dict) or not d.get("token"):
+        raise RelayError(502, f"GitHub gave no token for the installation ({st}); is the app still installed on "
+                              "the repository? A space owner can connect GitHub again in the settings")
+    with _inst_guard:
+        _inst_tokens[key] = (d["token"], time.time() + 3000)
+    return d["token"]
+
+
+def installation_repos(token):
+    out, page = [], 1
+    while page <= 10:
+        st, d = api("GET", f"/installation/repositories?per_page=100&page={page}", token)
+        if st != 200 or not isinstance(d, dict):
+            raise RelayError(502, f"GitHub didn't list the repositories ({st})")
+        got = d.get("repositories", [])
+        out += [{"repo": r["full_name"], "default_branch": r.get("default_branch") or "main", "private": bool(r.get("private"))}
+                for r in got]
+        if len(got) < 100:
+            break
+        page += 1
+    return out

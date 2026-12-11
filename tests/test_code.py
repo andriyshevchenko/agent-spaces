@@ -28,8 +28,35 @@ def run(args, cwd, **kw):
     return subprocess.run(args, cwd=cwd, env=GIT_ENV, check=True, capture_output=True, text=True, **kw).stdout
 
 
+def _rsa():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                            serialization.NoEncryption()).decode()
+    return key.public_key(), pem
+
+
+PUBLIC, PEM = _rsa()
+
+
+def jwt_ok(token):
+    """The server's app JWT, checked like GitHub would: RS256 with the app's key, issued by app 7."""
+    import base64 as b
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding
+    try:
+        h, p, sig = token.split(".")
+        pad = lambda x: x + "=" * (-len(x) % 4)
+        PUBLIC.verify(b.urlsafe_b64decode(pad(sig)), f"{h}.{p}".encode(), padding.PKCS1v15(), hashes.SHA256())
+        return json.loads(b.urlsafe_b64decode(pad(p)))["iss"] == "7"
+    except Exception:
+        return False
+
+
 class FakeGitHub(BaseHTTPRequestHandler):
     pulls = []
+    token_requests = []
 
     def log_message(self, *a):
         pass
@@ -46,6 +73,17 @@ class FakeGitHub(BaseHTTPRequestHandler):
         return (self.headers.get("Authorization") or "").removeprefix("Bearer ")
 
     def do_GET(self):
+        if self.path == "/app/installations/42":
+            if not jwt_ok(self.token()):
+                return self.reply(401, {"message": "bad JWT"})
+            return self.reply(200, {"id": 42, "permissions": {"contents": "write", "pull_requests": "write", "metadata": "read"}})
+        if self.path.startswith("/user/installations"):
+            mine = {"user-owner": [{"id": 42}], "user-mallory": [{"id": 43}]}.get(self.token())
+            return self.reply(200, {"installations": mine}) if mine is not None else self.reply(401, {})
+        if self.path.startswith("/installation/repositories"):
+            if self.token() != TOKEN:
+                return self.reply(401, {})
+            return self.reply(200, {"repositories": [{"full_name": "acme/garden", "default_branch": "main", "private": True}]})
         if self.token() not in (TOKEN, READ_ONLY):
             return self.reply(401, {"message": "Bad credentials"})
         if self.path == "/repos/acme/garden":
@@ -57,6 +95,18 @@ class FakeGitHub(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/app-manifests/abc123/conversions":
+            return self.reply(201, {"id": 7, "slug": "agent-spaces-test", "pem": PEM, "html_url": "https://github.com/apps/x",
+                                    "client_id": "Iv1.abc", "client_secret": "s3cret-client"})
+        if self.path == "/login/oauth/access_token":
+            ok = body.get("client_id") == "Iv1.abc" and body.get("client_secret") == "s3cret-client"
+            users = {"owner-code": "user-owner", "mallory-code": "user-mallory"}
+            return self.reply(200, {"access_token": users[body["code"]]} if ok and body.get("code") in users else {"error": "bad"})
+        if self.path == "/app/installations/42/access_tokens":
+            if not jwt_ok(self.token()):
+                return self.reply(401, {"message": "bad JWT"})
+            FakeGitHub.token_requests.append(body)
+            return self.reply(201, {"token": TOKEN, "expires_at": "2099-01-01T00:00:00Z"})
         if self.token() != TOKEN:
             return self.reply(401, {"message": "Bad credentials"})
         n = len(self.pulls) + 1
@@ -85,12 +135,13 @@ class CodeBase(Base):
         FakeGitHub.pulls = []
         self.fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHub)
         threading.Thread(target=self.fake.serve_forever, daemon=True).start()
-        self.saved = (coderelay.GITHUB_WEB, coderelay.GITHUB_API)
+        self.saved = (coderelay.GITHUB_WEB, coderelay.GITHUB_API, coderelay.GITHUB_OAUTH)
         coderelay.GITHUB_WEB = "file://" + self.gh_root
-        coderelay.GITHUB_API = f"http://127.0.0.1:{self.fake.server_address[1]}"
+        coderelay.GITHUB_API = coderelay.GITHUB_OAUTH = f"http://127.0.0.1:{self.fake.server_address[1]}"
+        FakeGitHub.token_requests = []
 
     def tearDown(self):
-        coderelay.GITHUB_WEB, coderelay.GITHUB_API = self.saved
+        coderelay.GITHUB_WEB, coderelay.GITHUB_API, coderelay.GITHUB_OAUTH = self.saved
         self.fake.shutdown()
         shutil.rmtree(self.gh_root, ignore_errors=True)
         super().tearDown()
@@ -139,6 +190,63 @@ class TestConnect(CodeBase):
         c.close()
         self.assertEqual(self.b1.st("DELETE", self.S + "/github"), 403)
         self.assertFalse(self.alice.ok("DELETE", self.S + "/github")["connected"])
+
+
+class TestGitHubApp(CodeBase):
+    def setUp(self):
+        super().setUp()
+        self.srv.origin = "https://spaces.example"
+        coderelay._inst_tokens.clear()
+
+    def follow(self, path):
+        st, body, _ = Client(self.base).call("GET", path)
+        page = body.decode() if isinstance(body, bytes) else str(body)
+        self.assertEqual(st, 200)
+        import html, re
+        return html.unescape(re.search(r'url=([^"]+)"', page).group(1)), page
+
+    def test_connect_with_two_clicks_and_no_token(self):
+        self.assertEqual(self.bob.st("POST", self.S + "/github/start", {}), 403)          # planners don't
+        r = self.alice.ok("POST", self.S + "/github/start", {})                           # the server admin, first time
+        self.assertTrue(r["post"].endswith("/settings/apps/new?state=" + r["post"].split("state=")[1]))
+        m = json.loads(r["manifest"])
+        self.assertEqual(m["default_permissions"], {"contents": "write", "pull_requests": "write", "metadata": "read"})
+        self.assertEqual(m["redirect_url"], "https://spaces.example/api/github/created")
+        state = r["post"].split("state=")[1]
+        # GitHub sends the admin back after Create: the app is kept, and Install comes next
+        nxt, _ = self.follow(f"/api/github/created?code=abc123&state={state}")
+        self.assertIn("/apps/agent-spaces-test/installations/new?state=", nxt)
+        self.assertIn("already has its GitHub App", self.follow(f"/api/github/created?code=abc123&state={state}")[1])   # once
+        state2 = nxt.split("state=")[1]
+        self.assertTrue(m["request_oauth_on_install"])
+        back, _ = self.follow(f"/api/github/installed?installation_id=42&setup_action=install&code=owner-code&state={state2}")
+        self.assertEqual(back, f"/#/s/{self.sid}/chat")
+        info = self.b1.ok("GET", self.S + "/github")
+        self.assertEqual((info["connected"], info["app"], info["repo"]), (True, True, "acme/garden"))
+        c = sqlite3.connect(self.db)
+        self.assertNotIn(b"PRIVATE KEY", repr(c.execute("SELECT * FROM github_app").fetchall()).encode())
+        c.close()
+        # from now on every owner just installs; and the agents' code goes through
+        r = self.alice.ok("POST", self.S + "/github/start", {})
+        self.assertIn("/apps/agent-spaces-test/installations/new?state=", r["url"])
+        tid = self.alice.ok("POST", self.S + "/todos", {"title": "Via the app"})["id"]
+        self.b1.ok("POST", self.S + f"/todos/{tid}/claim")
+        work = self.work_copy(self.b1)
+        base = run(["git", "rev-parse", "HEAD"], work).strip()
+        self.change(work, "app2.py", "x = 2\n", "App")
+        self.assertEqual(self.b1.ok("POST", self.S + f"/todos/{tid}/patch", {"patch": self.patch_since(work, base)})["pr"]["number"], 1)
+        self.assertEqual(FakeGitHub.token_requests[-1]["repositories"], ["garden"])     # a token for this repository only
+        # someone else's installation can't be claimed with your own state: GitHub says whose it is
+        st3 = self.alice.ok("POST", self.S + "/github/start", {})["url"].split("state=")[1]
+        self.assertIn("isn&#39;t one you can reach", self.follow(f"/api/github/installed?installation_id=42&code=mallory-code&state={st3}")[1])
+        self.assertIn("expired or was used", self.follow(f"/api/github/installed?installation_id=42&code=owner-code&state={st3}")[1])
+        self.assertIn("incomplete", self.follow("/api/github/installed?installation_id=42&state=x")[1])
+
+    def test_without_an_app_only_the_server_admin_starts(self):
+        c = sqlite3.connect(self.db)
+        c.execute("UPDATE members SET role='admin' WHERE id=?", (self.m_bob["id"],)); c.commit(); c.close()
+        st, err, _ = self.bob.call("POST", self.S + "/github/start", {})
+        self.assertEqual(st, 409); self.assertIn("its admin connects GitHub once", err["error"])
 
 
 class TestPatches(CodeBase):

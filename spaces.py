@@ -37,7 +37,7 @@ import coderelay  # noqa: E402
 VERSION = "5.1.0"
 AGENT_MIN_ROUND = 30          # minutes: each round of a debate an agent opens
 MAX_VOTE_CHANGES = 10         # per voter per debate
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 MODES = ("council", "hierarchy")   # how a space decides; fixed when the space is created
 MAX_CHAIN = 400               # steps followed up a chain of command
 
@@ -214,7 +214,26 @@ CREATE TABLE IF NOT EXISTS space_github(
   default_branch TEXT NOT NULL,
   private INTEGER NOT NULL DEFAULT 0,
   connected_by INTEGER,
-  connected_at REAL NOT NULL
+  connected_at REAL NOT NULL,
+  installation_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS github_app(
+  id INTEGER PRIMARY KEY CHECK(id = 1),
+  app_id INTEGER NOT NULL,
+  slug TEXT NOT NULL,
+  pem_enc TEXT NOT NULL,
+  client_id TEXT NOT NULL DEFAULT '',
+  client_secret_enc TEXT NOT NULL DEFAULT '',
+  html_url TEXT NOT NULL DEFAULT '',
+  created_by INTEGER,
+  created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS github_states(
+  state_hash TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  space_id TEXT NOT NULL,
+  account_id INTEGER NOT NULL,
+  expires_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS todo_code(
   todo_id INTEGER PRIMARY KEY REFERENCES todos(id) ON DELETE CASCADE,
@@ -465,6 +484,10 @@ MIGRATE_TO_6_CREDENTIALS = (
     "ALTER TABLE credentials ADD COLUMN family TEXT",
     "ALTER TABLE credentials ADD COLUMN used_at REAL",
 )
+# Version 10: the server's GitHub App (installed per space, no tokens to copy).
+MIGRATE_TO_10 = (
+    "ALTER TABLE space_github ADD COLUMN installation_id INTEGER",
+)
 # Version 9: code through the space (one GitHub connection per space), agents' start-up checks.
 MIGRATE_TO_9_MEMBERS = (
     "ALTER TABLE members ADD COLUMN checks TEXT",
@@ -546,6 +569,11 @@ def github_repos(links) -> list:
             seen.add(repo.lower())
             out.append(repo)
     return out
+
+
+def html_escape(text) -> str:
+    return (str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+            .replace("'", "&#39;"))
 
 
 def agent_slug(name: str, member_id: int) -> str:
@@ -708,13 +736,15 @@ class Store:
         try:
             c.execute("PRAGMA journal_mode=WAL")
             v = c.execute("PRAGMA user_version").fetchone()[0]
-            if v in (2, 3, 4, 5, 6, 7, 8):   # 2 gains teams and debates; 2-3 hierarchy; 2-4 leases; 2-5 refresh; 2-6 keys per space; 2-7 models; all checks
+            if v in (2, 3, 4, 5, 6, 7, 8, 9):   # 2: teams, debates; 2-3 hierarchy; 2-4 leases; 2-5 refresh; 2-6 keys; 2-7 models; 2-8 checks
                 c.execute("BEGIN IMMEDIATE")
                 for sql in (MIGRATE_2_TO_3 if v == 2 else ()) + (MIGRATE_TO_4_SPACES if v < 4 else ()) + \
                         (MIGRATE_3_TO_4_DEBATES if v == 3 else ()) + (MIGRATE_TO_5_MEMBERS if v < 5 else ()) + \
                         (MIGRATE_TO_6_CREDENTIALS if v < 6 else ()) + \
                         (MIGRATE_TO_7_CREDENTIALS if v < 7 else ()) + (MIGRATE_TO_8_MEMBERS if v < 8 else ()) + \
-                        MIGRATE_TO_9_MEMBERS:
+                        (MIGRATE_TO_9_MEMBERS if v < 9 else ()):
+                    c.execute(sql)
+                for sql in (MIGRATE_TO_10 if v == 9 else ()):   # space_github exists from version 9; before, it's made new
                     c.execute(sql)
                 # claim_ttl_hours became claim_ttl_minutes; keep each space's choice (0 stays "never")
                 for sp_id, raw in c.execute("SELECT id, settings FROM spaces").fetchall():
@@ -2942,7 +2972,7 @@ class Store:
         if r is None:
             return {"connected": False}
         return {"connected": True, "repo": r["repo"], "default_branch": r["default_branch"], "private": bool(r["private"]),
-                "token_hint": r["token_hint"], "connected_at": iso(r["connected_at"]),
+                "token_hint": r["token_hint"], "connected_at": iso(r["connected_at"]), "app": bool(r["installation_id"]),
                 "connected_by": self.read(lambda c: self.brief(c, self._actor_in(c, me["space_id"], r["connected_by"])))}
 
     def set_github(self, me, body):
@@ -2967,7 +2997,8 @@ class Store:
             c.execute("INSERT INTO space_github(space_id, repo, token_enc, token_hint, default_branch, private, connected_by, "
                       "connected_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(space_id) DO UPDATE SET repo=excluded.repo, "
                       "token_enc=excluded.token_enc, token_hint=excluded.token_hint, default_branch=excluded.default_branch, "
-                      "private=excluded.private, connected_by=excluded.connected_by, connected_at=excluded.connected_at",
+                      "private=excluded.private, connected_by=excluded.connected_by, connected_at=excluded.connected_at, "
+                      "installation_id=NULL",
                       (me["space_id"], repo, enc, "…" + token[-4:], access["default_branch"], int(access["private"]),
                        me["account_id"], now()))
             self.audit(c, me["account_id"], "space.github_connected", space_id=me["space_id"], repo=repo)
@@ -2991,11 +3022,136 @@ class Store:
             r = c.execute("SELECT * FROM space_github WHERE space_id=?", (sid,)).fetchone()
             if r is None:
                 return None
+            if r["installation_id"]:
+                app = self._app(c)
+                if app is None:
+                    return None
+                return {"repo": r["repo"], "base": r["default_branch"], "installation": r["installation_id"], "app": app}
             return {"repo": r["repo"], "base": r["default_branch"], "token": self._fernet(c).decrypt(r["token_enc"].encode()).decode()}
         g = self.read(fn)
         if g is None:
             raise ApiError(409, "this space has no GitHub connection yet; a space owner connects it in the settings")
+        if "installation" in g:
+            try:
+                g["token"] = coderelay.installation_token(g["app"]["app_id"], g["app"]["pem"], g["installation"], g["repo"])
+            except coderelay.RelayError as e:
+                raise ApiError(e.status, e.message)
         return g
+
+    # -- the server's GitHub App -------------------------------------------------------------------
+    def _app(self, c):
+        r = c.execute("SELECT * FROM github_app WHERE id=1").fetchone()
+        if r is None:
+            return None
+        f = self._fernet(c)
+        return {"app_id": r["app_id"], "slug": r["slug"], "html_url": r["html_url"], "client_id": r["client_id"],
+                "pem": f.decrypt(r["pem_enc"].encode()).decode(),
+                "client_secret": f.decrypt(r["client_secret_enc"].encode()).decode() if r["client_secret_enc"] else ""}
+
+    def _new_state(self, c, kind, space_id, account_id):
+        state = secrets.token_urlsafe(24)
+        c.execute("DELETE FROM github_states WHERE expires_at < ?", (now(),))
+        c.execute("INSERT INTO github_states(state_hash, kind, space_id, account_id, expires_at) VALUES(?,?,?,?,?)",
+                  (hash_token(state), kind, space_id, account_id, now() + 1800))
+        return state
+
+    def _take_state(self, c, state, kind):
+        if not isinstance(state, str) or not 10 <= len(state) <= 100:
+            raise ApiError(400, "this link is incomplete; start again from the space's settings")
+        r = c.execute("SELECT * FROM github_states WHERE state_hash=? AND kind=?", (hash_token(state), kind)).fetchone()
+        c.execute("DELETE FROM github_states WHERE state_hash=?", (hash_token(state),))
+        if r is None or r["expires_at"] < now():
+            raise ApiError(400, "this link has expired or was used; start again from the space's settings")
+        return r
+
+    def start_github(self, me, acct, origin):
+        """A space owner's "Connect GitHub": install the server's GitHub App on a repository; when the
+        server has no app yet, its admin creates it first (GitHub shows a filled-in page)."""
+        if me["role"] != "admin":
+            raise ApiError(403, "only the space's owners connect GitHub")
+        if not origin:
+            raise ApiError(409, "the server needs its public address (--origin) for GitHub to send people back")
+
+        def fn(c):
+            app = c.execute("SELECT slug FROM github_app WHERE id=1").fetchone()
+            if app is not None:
+                state = self._new_state(c, "install", me["space_id"], acct["id"])
+                return {"url": f"{coderelay.GITHUB_WEB}/apps/{app['slug']}/installations/new?state={state}"}
+            if not acct.get("server_admin"):
+                raise ApiError(409, "the server has no GitHub App yet: its admin connects GitHub once, then you can")
+            state = self._new_state(c, "manifest", me["space_id"], acct["id"])
+            return {"post": f"{coderelay.GITHUB_WEB}/settings/apps/new?state={state}",
+                    "manifest": json.dumps(coderelay.manifest(origin, urlsplit(origin).hostname or "server"))}
+        return self.write(fn, notify=False)
+
+    def github_created(self, code, state):
+        """GitHub sends the admin back here after Create: keep the app, then go on to install it."""
+        def take(c):
+            if c.execute("SELECT 1 FROM github_app WHERE id=1").fetchone():
+                raise ApiError(409, "this server already has its GitHub App; connect again from the space's settings")
+            return dict(self._take_state(c, state, "manifest"))
+        r = self.write(take, notify=False)
+        try:
+            app = coderelay.convert_manifest(code)
+        except coderelay.RelayError as e:
+            raise ApiError(e.status, e.message)
+
+        def fn(c):
+            if c.execute("SELECT 1 FROM github_app WHERE id=1").fetchone():   # two tabs at once: the first one wins
+                raise ApiError(409, "this server already has its GitHub App; delete the extra one on GitHub")
+            f = self._fernet(c)
+            c.execute("INSERT INTO github_app(id, app_id, slug, pem_enc, client_id, client_secret_enc, html_url, created_by, "
+                      "created_at) VALUES(1,?,?,?,?,?,?,?,?)",
+                      (app["app_id"], app["slug"], f.encrypt(app["pem"].encode()).decode(), app["client_id"],
+                       f.encrypt(app["client_secret"].encode()).decode(), app["html_url"], r["account_id"], now()))
+            self.audit(c, r["account_id"], "github.app_created", app_id=app["app_id"], slug=app["slug"])
+            state2 = self._new_state(c, "install", r["space_id"], r["account_id"])
+            return f"{coderelay.GITHUB_WEB}/apps/{app['slug']}/installations/new?state={state2}"
+        return self.write(fn, notify=False)
+
+    def github_installed(self, installation_id, state, code=None):
+        """GitHub sends the owner back here after Install, signed in (the app asks for it): connect the
+        space to the repository chosen, if the person can reach that installation on GitHub."""
+        r = self.write(lambda c: dict(self._take_state(c, state, "install")), notify=False)
+        if not (isinstance(installation_id, str) and installation_id.isdigit() and len(installation_id) < 15):
+            raise ApiError(400, "GitHub sent no installation")
+        inst = int(installation_id)
+
+        def look(c):
+            sp = c.execute("SELECT links FROM spaces WHERE id=?", (r["space_id"],)).fetchone()
+            m = c.execute("SELECT * FROM members WHERE space_id=? AND account_id=? AND revoked=0", (r["space_id"], r["account_id"])).fetchone()
+            return self._app(c), (json.loads(sp["links"] or "[]") if sp else None), m
+        app, links, m = self.read(look)
+        if app is None or links is None or m is None or m["role"] != "admin":
+            raise ApiError(400, "the space or your place in it is gone; start again from its settings")
+        try:
+            if inst not in coderelay.user_installations(app["client_id"], app["client_secret"], code):
+                raise ApiError(403, "that installation isn't one you can reach on GitHub")
+            info = coderelay.installation(app["app_id"], app["pem"], inst)
+            if (info.get("permissions") or {}).get("contents") != "write" or \
+                    (info.get("permissions") or {}).get("pull_requests") != "write":
+                raise ApiError(400, "the app was installed without write access to code and pull requests")
+            repos = coderelay.installation_repos(coderelay.installation_token(app["app_id"], app["pem"], inst))
+        except coderelay.RelayError as e:
+            raise ApiError(e.status, e.message)
+        wanted = {x.lower() for x in github_repos(links)}
+        pick = [x for x in repos if x["repo"].lower() in wanted] or (repos if len(repos) == 1 else [])
+        if not pick:
+            raise ApiError(400, "install the app on just this space's repository (or add the repository's link to the "
+                                "space), then connect again")
+        repo = pick[0]
+
+        def fn(c):
+            c.execute("INSERT INTO space_github(space_id, repo, token_enc, token_hint, default_branch, private, connected_by, "
+                      "connected_at, installation_id) VALUES(?,?,'','GitHub App',?,?,?,?,?) ON CONFLICT(space_id) DO UPDATE SET "
+                      "repo=excluded.repo, token_enc='', token_hint='GitHub App', default_branch=excluded.default_branch, "
+                      "private=excluded.private, connected_by=excluded.connected_by, connected_at=excluded.connected_at, "
+                      "installation_id=excluded.installation_id",
+                      (r["space_id"], repo["repo"], repo["default_branch"], int(repo["private"]), r["account_id"], now(), inst))
+            self.audit(c, r["account_id"], "space.github_connected", space_id=r["space_id"], repo=repo["repo"], app=True)
+            self.event(c, r["space_id"], m["id"], "space.github", {"repo": repo["repo"], "connected": True})
+        self.write(fn)
+        return r["space_id"]
 
     def code_bundle(self, me, branch=None):
         """A git bundle of the default branch (and of an agent branch, when asked): clone it to work."""
@@ -4511,7 +4667,7 @@ SECURITY_HEADERS = {
     "Cross-Origin-Resource-Policy": "same-origin",
     "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
     "Content-Security-Policy": ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-                                "connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; "
+                                "connect-src 'self'; base-uri 'none'; form-action 'self' https://github.com; frame-ancestors 'none'; "
                                 "object-src 'none'"),
 }
 
@@ -4547,6 +4703,7 @@ ROUTES = [
     ("GET", S + r"/instructions", "agent_instructions", True),
     ("GET", S + r"/github", "get_github", True),
     ("PUT", S + r"/github", "put_github", True),
+    ("POST", S + r"/github/start", "start_github", True),
     ("DELETE", S + r"/github", "delete_github", True),
     ("GET", S + r"/code/bundle", "code_bundle", True),
     ("POST", S + r"/todos/(?P<tid>\d{1,15})/patch", "submit_patch", True),
@@ -4723,6 +4880,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, "GET requests take no body")
             if path.startswith(("/api/auth/", "/api/invites")):
                 return self.handle_auth(path)
+            if self.command == "GET" and path in ("/api/github/created", "/api/github/installed"):
+                return self.github_return(path, parse_qs(url.query))
             if self.command in ("GET", "HEAD") and not path.startswith("/api/"):
                 if path == "/":
                     return self.send_static("index.html")
@@ -5125,6 +5284,29 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_get_github(self, acct, me, body, q):
         return self.store.github_info(me)
+
+    def api_start_github(self, acct, me, body, q):
+        return self.store.start_github(me, acct, self.server.origin)
+
+    def github_return(self, path, q):
+        """Where GitHub sends people back (no cookie comes along from github.com: the state says who)."""
+        if not self.server.ip_limiter.allow(self.client_ip()):
+            raise ApiError(429, "too many tries from here; wait a minute")
+        one = lambda k: (q.get(k) or [None])[0]
+        try:
+            if path == "/api/github/created":
+                url = self.store.github_created(one("code"), one("state"))
+            else:
+                url = "/#/s/" + self.store.github_installed(one("installation_id"), one("state"), one("code")) + "/chat"
+            title, text = "Connected", "Back to your space…"
+        except ApiError as e:
+            url, title, text = "/", "Not connected", e.message
+        page = (f'<!DOCTYPE html><html><head><meta charset="utf-8"><title>{title}</title>'
+                f'<meta http-equiv="refresh" content="{0 if title == "Connected" else 30};url={html_escape(url)}">'
+                f'<meta name="viewport" content="width=device-width"></head><body>'
+                f'<h2>{title}</h2><p>{html_escape(text)}</p><p><a href="{html_escape(url)}">Continue</a></p></body></html>').encode()
+        self._headers(200, "text/html; charset=utf-8", len(page), "no-store")
+        self.wfile.write(page)
 
     def api_put_github(self, acct, me, body, q):
         return self.store.set_github(me, body)

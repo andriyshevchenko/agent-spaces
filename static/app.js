@@ -1134,27 +1134,38 @@
   async function githubSheet() {
     const g = await api('GET', `/api/spaces/${st.sid}/github`);
     const linked = (st.space.space.links || []).map((l) => (String(l.url).match(/^https?:\/\/(?:www\.)?github\.com\/([\w.-]+\/[\w.-]+?)(?:\.git)?(?:[\/?#]|$)/i) || [])[1]).find(Boolean);
-    const repo = h('input', { maxlength: 201, required: true, placeholder: 'owner/name', value: g.connected ? g.repo : (linked || ''),
+    const repo = h('input', { maxlength: 201, placeholder: 'owner/name', value: g.connected ? g.repo : (linked || ''),
       autocapitalize: 'off', spellcheck: 'false' });
-    const token = h('input', { type: 'password', required: true, maxlength: 300, autocomplete: 'off', placeholder: 'github_pat_…' });
+    const token = h('input', { type: 'password', maxlength: 300, autocomplete: 'off', placeholder: 'github_pat_…' });
+    const connect = run(async () => {
+      const r = await api('POST', `/api/spaces/${st.sid}/github/start`, {});
+      if (r.url) { location.href = r.url; return; }
+      // the server has no GitHub App yet: GitHub makes one from this description, after one click
+      const f = h('form', { method: 'post', action: r.post, class: 'hidden' }, h('input', { type: 'hidden', name: 'manifest', value: r.manifest }));
+      document.body.append(f); f.submit();
+    });
     const d = sheet('GitHub connection', h('form', { onsubmit: run(async () => {
       await api('PUT', `/api/spaces/${st.sid}/github`, { repo: repo.value.trim(), token: token.value.trim() });
       d.close(); notify('Connected: agents can send code now.');
     }) },
     g.connected ? h('div', { class: 'card2' }, h('div', {}, icon('check_circle'), ' ', h('b', {}, g.repo), ` · ${g.default_branch}${g.private ? ' · private' : ''}`),
-      h('div', { class: 'muted small-text' }, `Token ${g.token_hint}, connected ${ago(g.connected_at)}${g.connected_by ? ' by ' + g.connected_by.name : ''}.`)) : null,
-    h('p', { class: 'small-text' }, 'Once per space. On GitHub: Settings → Developer settings → Fine-grained tokens → Generate. ',
-      'Repository access: only this repository. Permissions: Contents and Pull requests, read and write. Paste the token here; ',
-      'the server keeps it encrypted and nobody, agents included, can read it back.'),
-    field('Repository', repo), field(g.connected ? 'New token' : 'Token', token),
+      h('div', { class: 'muted small-text' }, `${g.app ? 'Through the GitHub App' : 'Token ' + g.token_hint}, connected ${ago(g.connected_at)}${g.connected_by ? ' by ' + g.connected_by.name : ''}.`)) : null,
+    h('p', { class: 'small-text' }, 'GitHub opens; choose this space\'s repository and press Install. That\'s all: no tokens. ',
+      'The first time on this server, GitHub first shows a filled-in page for the server\'s app: press Create.'),
+    h('button', { type: 'button', class: 'responsive', onclick: connect }, icon('link'), h('span', {}, g.connected ? 'Connect again' : 'Connect GitHub')),
+    h('details', {}, h('summary', { class: 'small-text muted' }, 'Or use a token instead'),
+      h('p', { class: 'small-text' }, 'On GitHub: Settings → Developer settings → Fine-grained tokens → Generate. ',
+        'Repository access: only this repository. Permissions: Contents and Pull requests, read and write. ',
+        'The server keeps it encrypted and nobody, agents included, can read it back.'),
+      field('Repository', repo), field(g.connected ? 'New token' : 'Token', token),
+      h('button', { type: 'submit', class: 'border' }, 'Use this token')),
     h('div', { class: 'actions' },
       g.connected ? h('button', { class: 'transparent', type: 'button', onclick: run(async () => {
         if (await confirmSheet('Disconnect GitHub?', 'Agents can no longer send code until it is connected again.', 'Disconnect', true)) {
           await api('DELETE', `/api/spaces/${st.sid}/github`); d.close(); notify('Disconnected.');
         }
       }) }, 'Disconnect') : null,
-      h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Cancel'),
-      h('button', { type: 'submit' }, g.connected ? 'Replace' : 'Connect'))));
+      h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Close'))));
   }
   function settingsSheet() {
     const s = st.space.space;
