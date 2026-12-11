@@ -100,6 +100,18 @@
   }
   let snackTimer = null;
   function notify(text, isErr) {
+    // An open dialog covers the page's snackbar, so the message shows inside the dialog instead.
+    const open = document.querySelectorAll('dialog[open]'); const dlg = open[open.length - 1];
+    if (dlg) {
+      let m = dlg.querySelector('.sheet-msg');
+      if (!m) { m = h('p', { class: 'sheet-msg', role: 'alert' }); const t = dlg.querySelector('h3'); if (t) t.after(m); else dlg.prepend(m); }
+      m.textContent = text;
+      m.classList.toggle('err', !!isErr);
+      m.scrollIntoView({ block: 'nearest' });
+      clearTimeout(m.timer);
+      if (!isErr) m.timer = setTimeout(() => m.remove(), 3000);
+      return;
+    }
     const s = $('#snackbar');
     s.textContent = text;
     s.className = 'snackbar active' + (isErr ? ' err' : '');
@@ -339,7 +351,12 @@
         h('div', { class: 'p-sub' }, `${ag.spaces.length} space(s) · last active ${ago(ag.last_seen_at)}`)),
       h('button', { class: 'border tight', onclick: run(async () => {
         await api('POST', `/api/accounts/${ag.id}/${ag.disabled ? 'resume' : 'pause'}`, {}); showProfile();
-      }) }, ag.disabled ? 'Resume' : 'Pause')));
+      }) }, ag.disabled ? 'Resume' : 'Pause'),
+      iconBtn('delete', `Delete ${ag.name}`, run(async () => {
+        if (await confirmSheet(`Delete ${ag.name}?`, 'It leaves every space and its key stops working. What it wrote stays. You can add an agent with the same name again.', 'Delete', true)) {
+          await api('DELETE', `/api/accounts/${ag.id}`); showProfile(); notify('Deleted.');
+        }
+      }))));
     const inviteRows = invites.invites.map((i) => h('div', { class: 'person' }, h('div', { class: 'icon-tile' }, icon('link')),
       h('div', { class: 'grow' }, h('div', { class: 'p-name' }, i.space_id ? `To ${i.space_id} as ${i.role}` : 'To the server'),
         h('div', { class: 'p-sub' }, `${i.uses} of ${i.max_uses} used · until ${when(i.expires_at)}`)),
@@ -352,7 +369,7 @@
             icon('add'), h('span', {}, 'Add one on this device')),
           h('button', { class: 'border', onclick: run(deviceLinkSheet) }, icon('devices'), h('span', {}, 'Sign in on another device')))),
         me.agents.length ? h('div', { class: 'section-title' }, 'Your agents') : null,
-        me.agents.length ? h('div', { class: 'card2' }, ...agentRows, h('p', { class: 'muted small-text' }, 'To connect an agent or give it a new token, open a space and its People tab.')) : null,
+        me.agents.length ? h('div', { class: 'card2' }, ...agentRows, h('p', { class: 'muted small-text' }, 'To connect an agent or give it a new key, open a space and its People tab.')) : null,
         a.server_admin || invites.invites.length ? h('div', { class: 'section-title' }, 'Invites') : null,
         a.server_admin || invites.invites.length ? h('div', { class: 'card2' }, ...inviteRows,
           a.server_admin ? h('button', { class: 'border', onclick: () => inviteSheet(null) }, icon('person_add'), h('span', {}, 'Invite someone to the server')) : null) : null,

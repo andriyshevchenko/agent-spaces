@@ -940,6 +940,23 @@ class Store:
                     "note": "Shown once. Give it only to the person or agent it is for, privately."}
         return self.write(fn)
 
+    def api_delete_agent(self, acct, target):
+        """An owner deletes one of their agents: it leaves every space, its keys stop, and its name is free
+        again. What it wrote stays, under its old name."""
+        def fn(c):
+            a = self._account_target(c, acct, target)
+            if a["kind"] != "agent":
+                raise ApiError(400, "you can delete your agents; ask the server admin about person accounts")
+            for m in c.execute("SELECT * FROM members WHERE account_id=? AND revoked=0", (a["id"],)).fetchall():
+                self._revoke(c, m, self._actor_in(c, m["space_id"], acct["id"]), force=True)
+            t = now()
+            c.execute("UPDATE credentials SET revoked_at=? WHERE account_id=? AND revoked_at IS NULL", (t, a["id"]))
+            c.execute("UPDATE accounts SET disabled=1, owner_account_id=NULL, name=? WHERE id=?",
+                      (f"{a['name']} (deleted {a['id']})"[:120], a["id"]))
+            self.audit(c, acct["id"], "account.deleted", account_id=a["id"], name=a["name"])
+            return {"id": a["id"], "deleted": True}
+        return self.write(fn)
+
     def _account_target(self, c, acct, target):
         if target == "me":
             target = acct["id"]
@@ -983,8 +1000,9 @@ class Store:
             return None
         acct = dict(row)
         if acct["kind"] == "agent":   # an agent stops working when its owner is disabled
-            if self.read(lambda c: c.execute("SELECT disabled FROM accounts WHERE id=?",
-                                             (acct["owner_account_id"],)).fetchone()[0]):
+            o = self.read(lambda c: c.execute("SELECT disabled FROM accounts WHERE id=?",
+                                              (acct["owner_account_id"],)).fetchone())
+            if o is None or o[0]:   # no owner (a deleted agent) or a disabled one
                 return None
         t = now()
         if acct["last_used_at"] is None or t - acct["last_used_at"] > SEEN_WRITE_EVERY:
@@ -1690,9 +1708,22 @@ class Store:
                 owner_acc = None
                 if kind == "agent":
                     owner_acc = acct["id"]   # you can only create agents that are yours
-                aid, token = self._create_account(c, body.get("name"), kind, owner_acc, acct["id"], agent_key=kind == "agent",
-                                                  space_id=sid)
-                a = c.execute("SELECT * FROM accounts WHERE id=?", (aid,)).fetchone()
+                same = c.execute("SELECT * FROM accounts WHERE name=?", (str(body.get("name") or "").strip(),)).fetchone()
+                if kind == "agent" and same is not None and same["kind"] == "agent" and same["owner_account_id"] == acct["id"] \
+                        and not same["disabled"]:
+                    # your own agent from another (or a deleted) space: it joins as itself, with a key for this space
+                    if c.execute("SELECT 1 FROM members WHERE space_id=? AND account_id=? AND revoked=0", (sid, same["id"])).fetchone():
+                        raise ApiError(409, f"{same['name']} is already in this space; use Connect to give it a new key")
+                    a = same
+                    token = self._issue_credential(c, a["id"], acct["id"], "first key", agent_key=True, space_id=sid)
+                else:
+                    if same is not None and same["kind"] == "agent" and same["owner_account_id"] == acct["id"]:
+                        raise ApiError(409, f"{same['name']} is your paused agent: resume it in your profile, or pick another name")
+                    if same is not None:
+                        raise ApiError(409, f"the name '{same['name']}' is taken; pick another name")
+                    aid, token = self._create_account(c, body.get("name"), kind, owner_acc, acct["id"], agent_key=kind == "agent",
+                                                      space_id=sid)
+                    a = c.execute("SELECT * FROM accounts WHERE id=?", (aid,)).fetchone()
             r = role or ("planner" if a["kind"] == "human" else "member")
             if not admin:
                 if a["kind"] != "agent" or a["owner_account_id"] != acct["id"] or r != "member":
@@ -4171,6 +4202,7 @@ ROUTES = [
     ("POST", r"/api/spaces", "create_space", False),
     ("POST", r"/api/accounts/(?P<aid>\d{1,15}|me)/tokens", "issue_token", False),
     ("POST", r"/api/accounts/(?P<aid>\d{1,15})/(?P<what>pause|resume)", "pause_account", False),
+    ("DELETE", r"/api/accounts/(?P<aid>\d{1,15})", "delete_account", False),
     ("GET", r"/api/admin/debug", "debug", False),
     # space level
     ("GET", S, "state", True),
@@ -4298,6 +4330,18 @@ class Handler(BaseHTTPRequestHandler):
                 data = f.read()
         except OSError:
             return self.send_json(404, {"error": "not found"})
+        if name == "index.html":
+            # the page asks for its scripts and styles by content, so a cache in between (a CDN's browser
+            # cache time, say) can never serve an old copy after an update
+            html = data.decode("utf-8")
+            for asset in ("app.css", "app.js", "markdown.js"):
+                try:
+                    with open(os.path.join(STATIC_DIR, asset), "rb") as f:
+                        v = hashlib.sha256(f.read()).hexdigest()[:12]
+                except OSError:
+                    continue
+                html = html.replace(f'"/static/{asset}"', f'"/static/{asset}?v={v}"')
+            data = html.encode("utf-8")
         # vendor files carry their version in the name, so they never change
         self._headers(200, STATIC_FILES[name], len(data),
                       "public, max-age=31536000, immutable" if name.startswith("vendor/") else "no-cache")
@@ -4645,6 +4689,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_issue_token(self, acct, me, body, q, aid):
         return self.store.api_issue_token(acct, aid if aid == "me" else int(aid), body)
+
+    def api_delete_account(self, acct, me, body, q, aid):
+        return self.store.api_delete_agent(acct, int(aid))
 
     def api_pause_account(self, acct, me, body, q, aid, what):
         return self.store.api_set_account_disabled(acct, int(aid), what == "pause")

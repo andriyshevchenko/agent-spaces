@@ -249,6 +249,9 @@ dialog.sheet .actions { display: flex; justify-content: flex-end; gap: .5rem; ma
 #snackbar { position: fixed; left: 50%; bottom: calc(5.5rem + env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 50;
   max-width: min(32rem, calc(100vw - 2rem)); }
 #snackbar.err { background: var(--bad); color: #fff; }
+.sheet-msg { margin: 0 0 .75rem; padding: .6rem .8rem; border-radius: .6rem; font-size: .9rem;
+  background: var(--surface-container-highest); color: var(--on-surface); }
+.sheet-msg.err { background: var(--error-container); color: var(--on-error-container); }
 
 /* Beer rounds the corners of many elements; list rows and option rows stay square */
 .person, .task, .entry, .opt-row, .event-line, .msg { border-radius: 0; }

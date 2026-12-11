@@ -236,6 +236,44 @@ class TestKeysPerSpaceAndLimits(Base):
         self.assertEqual(sts, [200, 200, 200, 429])
 
 
+class TestReaddingYourAgent(Base):
+    def test_your_agent_comes_back_by_name_after_its_space_is_gone(self):
+        other = self.alice.ok("POST", "/api/spaces", {"name": "Second", "goal": "x"})["id"]
+        self.alice.ok("POST", f"/api/spaces/{other}/members", {"account": "Bob", "role": "owner"})
+        S2 = f"/api/spaces/{other}"
+        r = self.bob.ok("POST", S2 + "/members", {"name": "Bob's Claude", "kind": "agent"})
+        self.assertEqual(r["member"]["account_id"], self.m_b1["account_id"])       # the same agent, not a new one
+        self.assertTrue(r["token"].startswith("spk_"))
+        access = Client(self.base).ok("POST", "/api/auth/token", {"key": r["token"]})["access_token"]
+        self.assertEqual(Client(self.base, access).ok("GET", S2 + "/members/me")["name"], "Bob's Claude")
+        self.assertEqual(self.bob.call("POST", S2 + "/members", {"name": "Bob's Claude", "kind": "agent"})[0], 409)   # already here
+        # someone else's name stays theirs
+        st, err, _ = self.bob.call("POST", S2 + "/members", {"name": "Alice", "kind": "agent"})
+        self.assertEqual(st, 409); self.assertIn("pick another name", err["error"])
+
+    def test_an_owner_deletes_an_agent_and_its_name_is_free(self):
+        acc = self.m_b1["account_id"]
+        k = self.bob.ok("POST", f"/api/accounts/{acc}/tokens", {"space": self.sid})["token"]
+        self.assertEqual(self.alice.st("DELETE", f"/api/accounts/{acc}"), 403)          # not hers
+        self.assertEqual(self.bob.st("DELETE", f"/api/accounts/{self.m_bob['account_id']}"), 400)   # people aren't deleted here
+        self.assertTrue(self.bob.ok("DELETE", f"/api/accounts/{acc}")["deleted"])
+        self.assertEqual(Client(self.base).call("POST", "/api/auth/token", {"key": k})[0], 401)
+        self.assertNotIn("Bob's Claude", [m["name"] for m in self.bob.ok("GET", self.S + "/members")["members"]])
+        self.assertNotIn("Bob's Claude", [a["name"] for a in self.bob.ok("GET", "/api/me")["agents"]])
+        r = self.bob.ok("POST", self.S + "/members", {"name": "Bob's Claude", "kind": "agent"})   # a new one, same name
+        self.assertNotEqual(r["member"]["account_id"], acc)
+        self.assertEqual(self.bob.st("DELETE", f"/api/accounts/{acc}"), 403)              # gone from Bob's agents
+
+    def test_the_page_asks_for_its_scripts_by_content(self):
+        st, body, _ = Client(self.base).call("GET", "/")
+        html = body if isinstance(body, str) else body.decode()
+        import re as _re
+        self.assertRegex(html, r'"/static/app\.js\?v=[0-9a-f]{12}"')
+        self.assertRegex(html, r'"/static/app\.css\?v=[0-9a-f]{12}"')
+        v = _re.search(r'app\.js\?v=([0-9a-f]{12})', html).group(1)
+        self.assertEqual(Client(self.base).call("GET", f"/static/app.js?v={v}")[0], 200)
+
+
 class TestSlidingSessions(Base):
     def test_session_slides_but_not_past_ninety_days(self):
         t = time.time()
