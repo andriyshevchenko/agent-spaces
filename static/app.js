@@ -554,26 +554,26 @@
     const prevH = box.scrollHeight, prevTop = box.scrollTop;
     const kids = [];
     if (st.older) kids.push(h('button', { class: 'border small older', onclick: run(loadOlder) }, 'Load earlier messages'));
-    let lastDay = null, last = null, run = [];
+    let lastDay = null, last = null, activityRun = [];
     // Three or more activity lines in a row fold into one line that opens on a tap.
     const flushRun = () => {
-      if (!run.length) return;
-      const lines = run.map((it) => { const [ic, txt] = eventText(it.e); return h('div', { class: 'event-line' }, icon(ic), h('span', { class: 'txt' }, txt), h('time', {}, hm(new Date(it.at)))); });
-      const key = run[0].id;
-      if (run.length < 3 || st.openRuns.has(key)) kids.push(...lines);
+      if (!activityRun.length) return;
+      const lines = activityRun.map((it) => { const [ic, txt] = eventText(it.e); return h('div', { class: 'event-line' }, icon(ic), h('span', { class: 'txt' }, txt), h('time', {}, hm(new Date(it.at)))); });
+      const key = activityRun[0].id;
+      if (activityRun.length < 3 || st.openRuns.has(key)) kids.push(...lines);
       else {
-        const n = run.length;
+        const n = activityRun.length;
         kids.push(h('button', { class: 'event-run', type: 'button', onclick: () => { st.openRuns.add(key); paintStream(true); } },
-          icon('unfold_more'), `${n} updates to the work: ${[...new Set(run.map((it) => it.e.type.split('.')[0]))].map((t) => ({ todo: 'to-dos', member: 'people', coordinator: 'coordinator', debate: 'debates', autonomy: 'autonomy' }[t] || t)).join(', ')}`,
-          h('time', { class: 'muted' }, hm(new Date(run[n - 1].at)))));
+          icon('unfold_more'), `${n} updates to the work: ${[...new Set(activityRun.map((it) => it.e.type.split('.')[0]))].map((t) => ({ todo: 'to-dos', member: 'people', coordinator: 'coordinator', debate: 'debates', autonomy: 'autonomy' }[t] || t)).join(', ')}`,
+          h('time', { class: 'muted' }, hm(new Date(activityRun[n - 1].at)))));
       }
-      run = [];
+      activityRun = [];
     };
     for (const it of st.items) {
       const d = new Date(it.at);
       const day = d.toDateString();
       if (day !== lastDay) { flushRun(); kids.push(h('div', { class: 'day' }, dayLabel(d))); lastDay = day; last = null; }
-      if (it.kind === 'event') { run.push(it); last = null; continue; }
+      if (it.kind === 'event') { activityRun.push(it); last = null; continue; }
       flushRun();
       if (it.id === st.unreadFrom) { kids.push(h('div', { class: 'unread-line' }, 'New')); last = null; }
       const m = it.m;
