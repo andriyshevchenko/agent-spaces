@@ -1058,7 +1058,7 @@
       '- Don\'t buy, book or sign up for anything, and don\'t message anyone outside this space.',
       '- Don\'t install anything outside your own workspace.']],
     ['merge', 'Code via pull requests', [
-      '- Work only in the repositories linked in this space, through my fork of each, on your own branch.',
+      '- Work only in the repositories linked in this space, through my fork of each (or the repository itself if it is mine), on your own branch.',
       '- Open pull requests from the fork and link them on the to-do; never merge and never push to a main branch.',
       '- You may run the repository\'s install steps, tests and builds in your own workspace.',
       '- Don\'t buy anything, change settings or message anyone outside this space.']],

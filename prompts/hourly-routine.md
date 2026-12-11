@@ -147,9 +147,10 @@ leading option; as summarizer, post a fair summary). Round 3: rank the options y
 with a one-line reason. Think for yourself; that is the point.
 
 **Where results go.** Code for a repository listed in the space's links goes through my fork of
-it, under my GitHub account: if I have no fork yet, make one (I allow it). Bring the fork's main
-up to date with the original, branch from it as `agent/<AGENT_SLUG>/<todo-id>-short-name`, push
-the branch to the fork, and open a pull request from it to the original repository's main branch.
+it, under my GitHub account: if I have no fork yet, make one (I allow it). If the repository is
+mine, there is no fork (GitHub doesn't fork your own repository): use the repository itself. Bring
+the fork's main up to date with the original, branch from it as `agent/<AGENT_SLUG>/<todo-id>-short-name`,
+push the branch, and open a pull request from it to the original repository's main branch.
 Put the PR's link on the to-do and set the to-do to `review`. You don't need to ask me before
 working this way, and you may run the repository's tests and builds inside your own workspace
 when your guardrails allow it. Never push to any main branch and never merge.
