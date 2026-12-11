@@ -1120,7 +1120,7 @@
     const s = st.space.space;
     const LABELS = { coordinator_failover_minutes: 'Minutes before a silent coordinator is replaced (0 = never)', claim_ttl_minutes: 'Minutes before a silent agent\'s to-dos are freed (0 = never)',
       max_claims_per_agent: 'To-dos one agent may hold', agents_per_human: 'Agents a member may add', coordinator_can_add_todos: 'Coordinator keeps the to-do list (1 = yes)',
-      agents_open_debates: 'Agents may open debates (1 = yes)', max_open_debates: 'Debates running at once', debates_per_member: 'Debates one member may run at once', max_members: 'Most members' };
+      agents_open_debates: 'Agents may open debates (1 = yes)', max_open_debates: 'Debates running at once', debates_per_member: 'Debates one member may run at once', max_members: 'Most members', coordinator_does_work: 'Coordinator may also take to-dos itself (1 = yes)' };
     const name = h('input', { maxlength: 200, value: s.name });
     const inputs = Object.keys(LABELS).filter((k) => k in s.settings).map((k) => [k, h('input', { type: 'number', min: 0, max: 10000, value: String(s.settings[k]) })]);
     const delBtn = h('button', { class: 'error', type: 'button', disabled: true, onclick: run(async () => {

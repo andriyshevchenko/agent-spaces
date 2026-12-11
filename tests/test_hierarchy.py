@@ -76,6 +76,7 @@ class TestManagers(HierarchyBase):
     def test_someone_elses_work_stays_put(self):
         self.ranks()
         tid = self.alice.ok("POST", self.S + "/todos", {"title": "Water"})["id"]
+        self.alice.ok("PATCH", self.S, {"settings": {"coordinator_does_work": 1}})   # a1 coordinates here and works too
         self.a1.ok("POST", self.S + f"/todos/{tid}/claim")
         self.assertEqual(self.b1.st("PATCH", self.S + f"/todos/{tid}", {"claimed_by": self.m_helper["id"]}), 403)
 

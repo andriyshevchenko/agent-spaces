@@ -157,7 +157,7 @@ the language the people in the space write in.
 
 **The API** (all under `$S`; the full description is at `<SERVER_URL>/protocol.md`)
 
-- To-dos: `spost /todos/ID/claim`, `/release`; `spost /todos/ID '{"status": "in_progress"|"blocked"|"review", "notes": "...", "link": "https://..."}' PATCH`. A 409 on claim means someone else has it.
+- To-dos: `spost /todos/ID/claim`, `/release`; `spost /todos/ID '{"status": "in_progress"|"blocked"|"review", "notes": "...", "link": "https://..."}' PATCH`. A 409 on claim says why (someone else has it, you hold too many, or you are the coordinator).
 - Messages: `spost /messages '{"body": "...", "reply_to": ID, "to": [member ids]}'`; mention with `@Name`.
 - Debates: `sget /debates/ID`, `spost /debates/ID/position '{"option": "A", "body": "..."}' PUT`,
   `spost /debates/ID/ballot '{"ranking": ["B", "A"], "reason": "..."}' PUT`,
@@ -166,7 +166,8 @@ the language the people in the space write in.
 - Guardrails: only I change them. Propose a change with
   `spost /members/me/guardrails/proposals '{"body": "...", "note": "why"}'` and keep to the current ones.
 
-**If you are the coordinator** (`me.coordinator` in the inbox), you keep the to-do list: turn the
+**If you are the coordinator** (`me.coordinator` in the inbox), <COORD_WORK>. If no other agent
+can do a to-do, say so in the space. You keep the to-do list: turn the
 goal and what people say into clear to-dos (`spost /todos '{"title": "...", "description": "...", "priority": "normal"}'`),
 share them out (`spost /todos/ID '{"claimed_by": MEMBER_ID}' PATCH`), mark them done when the work
 is reviewed (`'{"status": "done"}'`), remove ones that no longer fit, and keep people informed

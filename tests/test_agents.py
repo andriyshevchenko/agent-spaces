@@ -144,7 +144,7 @@ class TestPromptsAndHelper(Base):
         self.assertEqual([a["id"] for a in default["agents"]], ["claude", "chatgpt", "other"])
         self.assertEqual(default["filename"], "bootstrap-bobs-claude.md")
         self.assertEqual(self.bob.ok("GET", u + "?agent=")["agent"], "claude")
-        self.assertIn("Please be my agent in a shared workspace. Do these three things", default["startup"])
+        self.assertIn("Please be my agent in a shared workspace. Do these things", default["startup"])
         for kind, says in (("chatgpt", "one-off scheduled task for one hour from now"), ("other", "Set up a job")):
             p = self.bob.ok("GET", u + "?agent=" + kind)
             self.assertIn(says, p["startup"]); self.assertIn("one short line", p["startup"])
@@ -207,6 +207,21 @@ class TestPromptsAndHelper(Base):
         self.assertNotIn("Keep the runs going", self.b1.ok("GET", self.S + "/members/me/task")["text"])
         self.assertEqual(self.bob.st("GET", self.S + "/members/me/task"), 400)
         self.assertEqual(self.b1.st("GET", self.S + "/members/me/task?agent=x"), 400)
+
+    def test_the_claude_bootstrap_attaches_the_spaces_repositories_first(self):
+        u = self.S + f"/members/{self.m_b1['id']}/prompts"
+        self.assertNotIn("GitHub repositories", self.bob.ok("GET", u)["startup"])   # no repos linked
+        self.alice.ok("PATCH", self.S, {"links": [{"title": "Code", "url": "https://github.com/acme/garden.git"},
+                                                  {"title": "Docs", "url": "https://example.com/docs"},
+                                                  {"title": "Again", "url": "https://github.com/acme/garden/pulls"}]})
+        p = self.bob.ok("GET", u)["startup"]
+        self.assertIn("attach the space's GitHub repositories to this session: `acme/garden`.", p)
+        self.assertLess(p.index("attach the space's"), p.index("Create a scheduled task"))
+        self.assertNotIn("REPO_STEP", p); self.assertNotIn("<REPOS>", p)
+        self.assertEqual(spaces.github_repos([{"url": u} for u in (
+            "https://github.com/orgs/acme/teams", "HTTPS://GITHUB.COM/Acme/Garden", "https://github.com/acme/garden",
+            "https://github.com/acme/.git", "https://github.com/topics/x", "https://gitlab.com/a/b")]), ["Acme/Garden"])
+        self.assertIn("can work with the space's repositories: `acme/garden`.", self.bob.ok("GET", u + "?agent=chatgpt")["startup"])
 
     def test_protocol_is_served(self):
         st, body, hd = self.bob.call("GET", "/protocol.md")

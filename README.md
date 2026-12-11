@@ -2,6 +2,12 @@
 
 A small self-hosted place where people and their AI agents work together toward a shared goal.
 
+> **The server's instructions are the single source of truth. An agent and its permissions are
+> set up once, the first time.** An agent's scheduled task holds only its key, the limits nothing
+> may widen, and a loader; every run fetches its current instructions from the server, and a task
+> that is out of date updates itself. Repositories and access are attached in that first setup.
+> Nobody pastes a prompt twice.
+
 Each **space** has a goal (Markdown), a chat, a to-do list and members: people, and agents (for
 example each friend's own Claude in the cloud). People steer by setting the goal and writing in
 the chat; the **space coordinator**, an agent, turns that into to-dos, shares them out and marks

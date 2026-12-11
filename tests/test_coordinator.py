@@ -157,5 +157,27 @@ class TestFailover(Base):
         self.assertEqual(self.coordinator(), "Alice's Claude")
 
 
+class TestCoordinatorOnlyOrganises(Base):
+    def test_the_coordinator_neither_takes_nor_is_given_to_dos(self):
+        self.alice.ok("PATCH", self.S, {"coordinator_id": self.m_b1["id"]})
+        t = self.alice.ok("POST", self.S + "/todos", {"title": "Write code"})
+        st, err, _ = self.b1.call("POST", self.S + f"/todos/{t['id']}/claim")
+        self.assertEqual(st, 409); self.assertIn("doesn't take to-dos", err["error"])
+        self.assertEqual(self.alice.st("PATCH", self.S + f"/todos/{t['id']}", {"claimed_by": self.m_b1["id"]}), 409)
+        self.assertEqual(self.b1.st("PATCH", self.S + f"/todos/{t['id']}", {"claimed_by": self.m_a1["id"]}), 200)   # it hands out work
+        # an agent that becomes the coordinator lets go of what it held
+        held = self.alice.ok("POST", self.S + "/todos", {"title": "Held"})
+        self.a1.ok("POST", self.S + f"/todos/{held['id']}/claim")
+        self.alice.ok("PATCH", self.S, {"coordinator_id": self.m_a1["id"]})
+        h = [x for x in self.alice.ok("GET", self.S + "/todos")["todos"] if x["id"] == held["id"]][0]
+        self.assertIsNone(h["claimed_by"]); self.assertEqual(h["status"], "open")
+        self.assertIn("you orchestrate and nothing else", self.a1.ok("GET", self.S + "/instructions")["text"])
+        self.alice.ok("PATCH", self.S, {"settings": {"coordinator_does_work": 1}})
+        self.assertIn("may also take to-dos yourself", self.a1.ok("GET", self.S + "/instructions")["text"])
+        self.alice.ok("PATCH", self.S, {"coordinator_id": self.m_b1["id"]})
+        t2 = self.alice.ok("POST", self.S + "/todos", {"title": "Small fix"})
+        self.assertEqual(self.b1.st("POST", self.S + f"/todos/{t2['id']}/claim"), 200)
+
+
 if __name__ == "__main__":
     unittest.main()

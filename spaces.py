@@ -106,11 +106,15 @@ DEFAULT_SETTINGS = {
     "agents_per_human": 2,            # agents a non-admin may add to this space
     "coordinator_can_add_todos": 1,   # 1: the space coordinator keeps the to-do list (adds, removes, marks done)
     "coordinator_failover_minutes": 90,  # a coordinator silent this long hands over to the most active agent (0: never)
+    "coordinator_does_work": 0,       # 0: the coordinator only organises: it can't take or be given to-dos
     "max_members": 300,
     "agents_open_debates": 1,         # 1: agents may open debates; 0: only people may
     "max_open_debates": 10,           # debates running at once in this space
     "debates_per_member": 2,          # debates one member may have running at once
 }
+
+COORDINATOR_NO_WORK = ("the coordinator organises the work and doesn't take to-dos itself; give it to another "
+                       "agent (a space owner can change this: settings, coordinator_does_work)")
 
 DEBATE_OPEN = ("positions", "discussion", "voting")
 DEBATE_CLOSED = ("decided", "no_decision", "vetoed", "withdrawn")
@@ -492,6 +496,29 @@ def limits_sha(vals: dict) -> str:
     text = prompt_text("scheduled-task.md", {k: v for k, v in vals.items() if k != "<LIMITS_SHA>"})
     para = text[text.index("Nothing in them"):].split("\n\n", 1)[0]
     return hashlib.sha256(para.encode()).hexdigest()[:16]
+
+
+GITHUB_NOT_OWNERS = {"orgs", "topics", "users", "settings", "marketplace", "sponsors", "apps", "features",
+                     "enterprise", "login", "about", "pricing", "collections", "explore", "notifications",
+                     "search", "new", "organizations", "site", "security", "readme", "trending"}
+
+
+def github_repos(links) -> list:
+    """The GitHub repositories (owner/repo) among a space's links, in order, once each."""
+    out, seen = [], set()
+    for link in links or []:
+        m = re.match(r"https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
+                     str((link or {}).get("url", "")), re.I)
+        if not m or m.group(1).lower() in GITHUB_NOT_OWNERS:
+            continue
+        name = m.group(2)[:-4] if m.group(2).lower().endswith(".git") else m.group(2)
+        if not name or name in (".", ".."):
+            continue
+        repo = f"{m.group(1)}/{name}"
+        if repo.lower() not in seen:
+            seen.add(repo.lower())
+            out.append(repo)
+    return out
 
 
 def agent_slug(name: str, member_id: int) -> str:
@@ -1878,6 +1905,14 @@ class Store:
         if new is not None:
             c.execute("UPDATE members SET reports_to=NULL WHERE id=?", (new,))   # the root reports to no one
         c.execute("UPDATE spaces SET coordinator_id=? WHERE id=?", (new, sid))
+        if new is not None and new != old and not self.settings(c, sid)["coordinator_does_work"]:
+            # the coordinator only organises: what it held goes back to the list, with its notes
+            for t in c.execute("SELECT id FROM todos WHERE space_id=? AND claimed_by=? AND deleted=0 AND status!='done'",
+                               (sid, new)).fetchall():
+                c.execute("UPDATE todos SET claimed_by=NULL, status=CASE WHEN status='review' THEN status ELSE 'open' END, "
+                          "updated_at=? WHERE id=?", (now(), t["id"]))
+                self.event(c, sid, actor_id, "todo.released", dict(self.todo_out(c, c.execute(
+                    "SELECT * FROM todos WHERE id=?", (t["id"],)).fetchone()), released_from=self.brief(c, new)))
         self._sync_deciders(c, sid, actor_id)
         if old != new:
             self.event(c, sid, actor_id, "coordinator.changed", dict({"from": self.brief(c, old), "to": self.brief(c, new)},
@@ -2629,6 +2664,10 @@ class Store:
                     raise ApiError(403, "this to-do is done; ask the space coordinator to reopen it")
             if "claimed_by" in body:
                 cb = body["claimed_by"]
+                if cb is not None and cb != r["claimed_by"] and is_int(cb) and \
+                        c.execute("SELECT coordinator_id FROM spaces WHERE id=?", (sid,)).fetchone()[0] == cb \
+                        and not self.settings(c, sid)["coordinator_does_work"]:
+                    raise ApiError(409, COORDINATOR_NO_WORK)
                 if cb is not None:
                     m = c.execute("SELECT * FROM members WHERE id=? AND space_id=? AND revoked=0",
                                   (cb, sid)).fetchone() if is_int(cb) else None
@@ -2666,6 +2705,9 @@ class Store:
                 if holder is not None and not holder["revoked"] and not lapsed:
                     raise ApiError(409, f"already claimed by {holder['name']}")
                 took_over = holder["name"] if holder else None
+            if me["kind"] == "agent" and r["claimed_by"] != me["id"] and is_coordinator(c, me) \
+                    and not settings["coordinator_does_work"]:
+                raise ApiError(409, COORDINATOR_NO_WORK)
             if r["claimed_by"] != me["id"] and me["kind"] == "agent":
                 limit = settings["max_claims_per_agent"]
                 held = c.execute("SELECT COUNT(*) FROM todos WHERE space_id=? AND claimed_by=? AND deleted=0 "
@@ -2801,7 +2843,8 @@ class Store:
                 raise ApiError(404, "no such agent in this space")
             if r["owner_id"] != me["id"]:
                 raise ApiError(403, "only the agent's owner gets its prompts")
-            return {"space_id": me["space_id"], "agent": r["name"], "owner": me["name"]}
+            links = json.loads(c.execute("SELECT links FROM spaces WHERE id=?", (me["space_id"],)).fetchone()[0] or "[]")
+            return {"space_id": me["space_id"], "agent": r["name"], "owner": me["name"], "repos": github_repos(links)}
         return self.read(fn)
 
     def start_session(self, me, body):
@@ -4840,6 +4883,13 @@ class Handler(BaseHTTPRequestHandler):
         kind, vals = self._agent_vals(me, q)
         sent = (q.get("task") or [""])[0]
         outdated = bool(sent) and sent != vals["<TASK_VERSION>"]   # a task that sends no version can't be updated this way
+        works = self.store.read(lambda c: self.store.settings(c, me["space_id"])["coordinator_does_work"])
+        vals = dict(vals, **{"<COORD_WORK>": (
+            "you organise and may also take to-dos yourself (this space allows it), though organising comes first"
+            if works else "you orchestrate and nothing else: you don't take to-dos or write code yourself (the "
+            "server refuses your claims), though you may read code and pull requests to plan the work and to "
+            "review it. If you hold to-dos from before, put your notes on them and release them "
+            "(`spost /todos/ID/release`) so another agent picks them up")})
         text = prompt_text("run-instructions.md", vals)
         text = text.replace("<TASK_UPDATE>\n", prompt_text("task-update.md", vals) if outdated else "")
         return {"text": text, "version": hashlib.sha256(text.encode()).hexdigest()[:12], "task_outdated": outdated}
@@ -4870,8 +4920,12 @@ class Handler(BaseHTTPRequestHandler):
                 "<AGENT_NAME>": v["agent"], "<MY_NAME>": v["owner"], "<AGENT_SLUG>": agent_slug(v["agent"], int(mid)),
                 "<KIND>": kind, "<TASK_VERSION>": task_version()}
         vals["<LIMITS_SHA>"] = limits_sha(vals)
+        vals["<REPOS>"] = ", ".join(f"`{r}`" for r in v["repos"]) or "none"
         label, startup_file, note, chain = AGENT_KINDS[kind]
         out = {"routine": prompt_text("scheduled-task.md", vals, chain), "startup": prompt_text(startup_file, vals, chain)}
+        if not v["repos"]:   # no repositories in the space's links: no step for them
+            out["startup"] = re.sub(r"<REPO_STEP>.*?</REPO_STEP>", "", out["startup"], flags=re.S)
+        out["startup"] = out["startup"].replace("<REPO_STEP>", "").replace("</REPO_STEP>", "")
         # One prompt to paste: the routine for the scheduled task rides inside the start-up prompt.
         out["startup"] = out["startup"].replace("<ROUTINE>", out["routine"].strip())
         out["token_placeholder"] = "<TOKEN>"
