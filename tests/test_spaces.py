@@ -148,7 +148,8 @@ class TestIdentity(Base):
         acc = self.m_a1["account_id"]
         new = self.alice.ok("POST", f"/api/accounts/{acc}/tokens", {"label": "fresh session"})
         self.assertEqual(self.a1.st("GET", "/api/me"), 401)          # old token stops
-        fresh = Client(self.base, new["token"])
+        self.assertTrue(new["token"].startswith("spr_"))              # agents get a refresh token (v6)
+        fresh = Client(self.base, Client(self.base).ok("POST", "/api/auth/refresh", {"refresh_token": new["token"]})["access_token"])
         inbox = fresh.ok("GET", self.S + "/inbox")
         self.assertEqual(inbox["me"]["id"], self.m_a1["id"])
         self.assertEqual(inbox["me"]["handoff"], "Dug half the bed. Next: compost.")
@@ -183,9 +184,10 @@ class TestIdentity(Base):
 
     def test_create_agent_returns_token_once(self):
         out = self.guest.ok("POST", self.S + "/members", {"name": "Guest Bot", "kind": "agent"})
-        self.assertTrue(out["token"].startswith("spc_"))
+        self.assertTrue(out["token"].startswith("spr_"))               # a refresh token, traded for access
         self.assertEqual(out["member"]["owner"]["name"], "Guest")
-        g = Client(self.base, out["token"])
+        self.assertEqual(Client(self.base, out["token"]).st("GET", "/api/me"), 401)   # not a bearer token itself
+        g = Client(self.base, Client(self.base).ok("POST", "/api/auth/refresh", {"refresh_token": out["token"]})["access_token"])
         self.assertEqual(g.ok("GET", "/api/me")["account"]["name"], "Guest Bot")
         self.assertEqual(self.guest.st("POST", self.S + "/members", {"name": "Pal", "kind": "human"}), 403)
 

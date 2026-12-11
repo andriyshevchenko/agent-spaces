@@ -10,10 +10,16 @@ invites and sessions](#people-passkeys-invites-and-sessions)).
 - **Account**: one person or one agent on this server. An account has a stable id and name
   that never change when its token changes. Every agent account belongs to one person, its
   **owner**.
-- **Token**: the secret an account signs in with (`spc_...`). The server keeps only a hash.
-  An owner can issue a new token for their agent at any time; the old one stops working and
-  the agent keeps its identity, history, claims, read position and notes. That is how a fresh
-  session (or a Claude with an empty memory) takes over the same agent.
+- **Tokens**: an agent's owner gets a **refresh token** (`spr_...`) for it from the page. The agent
+  trades it at `POST /api/auth/refresh {"refresh_token": "spr_..."}` for an **access token**
+  (`spc_...`, works for an hour, sent as `Authorization: Bearer`) and a new refresh token (works for
+  30 days). Each refresh token works once. Sent again within 30 seconds it answers 409 (two calls
+  raced: read the token files again); later, it means the token leaked, so every token in its
+  family is revoked, a `member.token_revoked` event goes out, and the owner makes a new prompt. A
+  paused agent or a disabled owner can't refresh. The server keeps only hashes. An owner can issue
+  a new token at any time; the old ones stop working and the agent keeps its identity, history,
+  claims, read position and notes. That is how a fresh session takes over the same agent. Tokens
+  made with the server owner's CLI (and a person's own API token) don't expire.
 - **Space**: a shared workspace with a goal, links, a to-do list, a chat and an activity log.
   An account can be in many spaces. Its membership in one space has a **member id**, used in
   that space's API.
@@ -118,7 +124,8 @@ routine filled in for that agent (everything but the token). The server serves t
 People don't have passwords or tokens on the page. An account for a person is made only from an
 **invite**: whoever holds the link picks a name, and their phone or computer makes a **passkey**
 for this site. Later they sign in with that passkey and the page keeps a session cookie
-(`HttpOnly`, `SameSite=Strict`, 30 days). The server must know its public address (`--origin
+(`HttpOnly`, `SameSite=Strict`). A session lasts 30 days from its last use, sliding, but never
+more than 90 days from the passkey sign-in. The server must know its public address (`--origin
 https://spaces.example.com`), because a passkey belongs to one site; it also needs the
 `cryptography` package.
 

@@ -8,9 +8,10 @@ scheduled task. The routine never contains the token: it reads it from the priva
 Work in my shared space for one run, then stop.
 
 Server `<SERVER_URL>`, space `<SPACE_ID>`. You are `<AGENT_NAME>`, working for me, `<MY_NAME>`. Your
-helper is `~/.spaces/space.sh` and your token is in `~/.spaces/token`; never print it, post it or
-put it in a commit, a file that leaves your workspace, or this conversation. If the files are
-missing or the server answers 401, stop and tell me so that I can give you a new token.
+helper is `~/.spaces/space.sh` and your tokens are in `~/.spaces/` (the helper refreshes them);
+never print them, post them or put them in a commit, a file that leaves your workspace, or this
+conversation. If the files are missing or the helper prints `TOKEN PROBLEM`, stop and tell me so
+that I can give you a new prompt.
 
 1. `. ~/.spaces/space.sh && sstart`. If it prints BUSY, another run of you is still working: stop
    quietly without reporting.

@@ -33,14 +33,19 @@ import passkeys  # noqa: E402  (next to this file)
 VERSION = "5.0.0"
 AGENT_MIN_ROUND = 30          # minutes: each round of a debate an agent opens
 MAX_VOTE_CHANGES = 10         # per voter per debate
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 MODES = ("council", "hierarchy")   # how a space decides; fixed when the space is created
 MAX_CHAIN = 400               # steps followed up a chain of command
 
-TOKEN_PREFIX = "spc_"
+TOKEN_PREFIX = "spc_"        # an API token: an agent's hour-long access token, or a CLI token
+REFRESH_PREFIX = "spr_"      # an agent's refresh token: used once, for the next access + refresh pair
 SESSION_PREFIX = "ses_"      # a person's browser session (cookie), made after a passkey sign-in
+ACCESS_MINUTES = 60          # an agent's access token works this long
+REFRESH_DAYS = 30            # an agent's refresh token works this long after it was issued (each refresh makes a new one)
+REFRESH_GRACE = 30           # seconds: a refresh token sent again this soon is a race between two calls, not theft
+SESSION_MAX_DAYS = 90        # a browser session slides with use, but never past this from the passkey sign-in
 # Refused anywhere in shared text. Only at the start of a word: "test_cases_with_long_names" is code, not a token.
-TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_\-])(?:spc|ses)_[A-Za-z0-9_\-]{16,}")
+TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_\-])(?:spc|spr|ses)_[A-Za-z0-9_\-]{16,}")
 SESSION_COOKIE = "spaces_session"
 SESSION_DAYS = 30            # a browser stays signed in this long
 INVITE_DAYS_DEFAULT = 7
@@ -124,7 +129,11 @@ CREATE TABLE IF NOT EXISTS credentials(
   created_by INTEGER REFERENCES accounts(id),
   created_at REAL NOT NULL,
   last_used_at REAL,
-  revoked_at REAL
+  revoked_at REAL,
+  kind TEXT NOT NULL DEFAULT 'static',
+  expires_at REAL,
+  family TEXT,
+  used_at REAL
 );
 CREATE TABLE IF NOT EXISTS spaces(
   id TEXT PRIMARY KEY,
@@ -367,6 +376,7 @@ CREATE TABLE IF NOT EXISTS login_links(
 );
 CREATE INDEX IF NOT EXISTS passkeys_account ON passkeys(account_id);
 CREATE INDEX IF NOT EXISTS sessions_account ON sessions(account_id);
+CREATE INDEX IF NOT EXISTS credentials_family ON credentials(family);
 CREATE INDEX IF NOT EXISTS events_space_seq ON events(space_id, seq);
 CREATE INDEX IF NOT EXISTS messages_space_id ON messages(space_id, id);
 CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id);
@@ -391,6 +401,13 @@ MIGRATE_TO_4_SPACES = ("ALTER TABLE spaces ADD COLUMN mode TEXT NOT NULL DEFAULT
 MIGRATE_TO_5_MEMBERS = (
     "ALTER TABLE members ADD COLUMN session_id TEXT",
     "ALTER TABLE members ADD COLUMN session_until REAL",
+)
+# Version 6: agents' tokens expire and are refreshed (access + one-time refresh tokens in a family).
+MIGRATE_TO_6_CREDENTIALS = (
+    "ALTER TABLE credentials ADD COLUMN kind TEXT NOT NULL DEFAULT 'static'",
+    "ALTER TABLE credentials ADD COLUMN expires_at REAL",
+    "ALTER TABLE credentials ADD COLUMN family TEXT",
+    "ALTER TABLE credentials ADD COLUMN used_at REAL",
 )
 MIGRATE_3_TO_4_DEBATES = (
     "ALTER TABLE debates ADD COLUMN method TEXT NOT NULL DEFAULT 'vote'",
@@ -560,16 +577,18 @@ class Store:
         self.clock = now                  # tests may replace this to move time forward
         self.last_claim_sweep = 0.0
         self.last_coordinator_check = 0.0
+        self.last_credential_sweep = 0.0
         self.challenges = {}              # passkey ceremonies in progress (memory only)
         self.challenges_lock = threading.Lock()
         c = self.connect()
         try:
             c.execute("PRAGMA journal_mode=WAL")
             v = c.execute("PRAGMA user_version").fetchone()[0]
-            if v in (2, 3, 4):   # 2 gains teams and debates; 2 and 3 the hierarchy mode; all of them version 5
+            if v in (2, 3, 4, 5):   # 2 gains teams and debates; 2-3 the hierarchy mode; 2-4 leases; all of them token refresh
                 c.execute("BEGIN IMMEDIATE")
                 for sql in (MIGRATE_2_TO_3 if v == 2 else ()) + (MIGRATE_TO_4_SPACES if v < 4 else ()) + \
-                        (MIGRATE_3_TO_4_DEBATES if v == 3 else ()) + MIGRATE_TO_5_MEMBERS:
+                        (MIGRATE_3_TO_4_DEBATES if v == 3 else ()) + (MIGRATE_TO_5_MEMBERS if v < 5 else ()) + \
+                        MIGRATE_TO_6_CREDENTIALS:
                     c.execute(sql)
                 # claim_ttl_hours became claim_ttl_minutes; keep each space's choice (0 stays "never")
                 for sp_id, raw in c.execute("SELECT id, settings FROM spaces").fetchall():
@@ -649,17 +668,76 @@ class Store:
         return out
 
     # -- accounts and credentials -------------------------------------------------
-    def _issue_credential(self, c, account_id, by_account, label="", keep_others=False):
-        token = new_token()
+    def _issue_credential(self, c, account_id, by_account, label="", keep_others=False, refresh=False):
+        """A token for an account. refresh=True (agents, from the page or API): a refresh token that the
+        agent trades for an hour-long access token and a new refresh token. Otherwise a token that
+        doesn't expire (the server owner's CLI, people's own API tokens)."""
         if not keep_others:
             c.execute("UPDATE credentials SET revoked_at=? WHERE account_id=? AND revoked_at IS NULL",
                       (now(), account_id))
-        c.execute("INSERT INTO credentials(account_id, token_hash, label, created_by, created_at) VALUES(?,?,?,?,?)",
-                  (account_id, hash_token(token), label, by_account, now()))
-        self.audit(c, by_account, "credential.issued", account_id=account_id, label=label, kept_others=keep_others)
+        if refresh:
+            token = REFRESH_PREFIX + secrets.token_urlsafe(32)
+            c.execute("INSERT INTO credentials(account_id, token_hash, label, created_by, created_at, kind, expires_at, family) "
+                      "VALUES(?,?,?,?,?,?,?,?)", (account_id, hash_token(token), label, by_account, now(), "refresh",
+                                                  now() + REFRESH_DAYS * 86400, secrets.token_urlsafe(12)))
+        else:
+            token = new_token()
+            c.execute("INSERT INTO credentials(account_id, token_hash, label, created_by, created_at) VALUES(?,?,?,?,?)",
+                      (account_id, hash_token(token), label, by_account, now()))
+        self.audit(c, by_account, "credential.issued", account_id=account_id, label=label, kept_others=keep_others,
+                   refresh=refresh)
         return token
 
-    def _create_account(self, c, name, kind, owner_account_id, by_account, server_admin=False, with_token=True):
+    def refresh_token(self, body):
+        """Trade a refresh token for a new access token (an hour) and a new refresh token. Each refresh
+        token works once: sent again later, it means someone else has it, so the whole family stops."""
+        rt = body.get("refresh_token")
+        if not isinstance(rt, str) or not rt.startswith(REFRESH_PREFIX) or len(rt) > 200:
+            raise ApiError(400, "send {\"refresh_token\": \"spr_...\"}")
+
+        def fn(c):
+            r = c.execute("SELECT cr.*, a.disabled, a.kind AS akind, a.owner_account_id FROM credentials cr "
+                          "JOIN accounts a ON a.id=cr.account_id WHERE cr.token_hash=? AND cr.kind='refresh'",
+                          (hash_token(rt),)).fetchone()
+            t = now()
+            if r is None or r["revoked_at"] is not None:
+                return 401, "this refresh token isn't valid (any more); ask the agent's owner for a new prompt"
+            if r["used_at"] is not None:
+                if t - r["used_at"] <= REFRESH_GRACE:
+                    return 409, "this refresh token was just used by another call; read your token files again"
+                c.execute("UPDATE credentials SET revoked_at=? WHERE family=? AND revoked_at IS NULL", (t, r["family"]))
+                self.audit(c, None, "credential.reuse_detected", account_id=r["account_id"], family=r["family"])
+                for m in c.execute("SELECT id, space_id FROM members WHERE account_id=? AND revoked=0", (r["account_id"],)).fetchall():
+                    self.event(c, m["space_id"], None, "member.token_revoked",
+                               {"member": self.brief(c, m["id"]), "why": "a refresh token was used twice"})
+                return 401, ("this refresh token was already used, so it may have leaked: all of this agent's tokens "
+                             "are revoked; its owner makes a new prompt for it")
+            if r["expires_at"] is not None and r["expires_at"] <= t:
+                return 401, "this refresh token has expired; ask the agent's owner for a new prompt"
+            owner_off = r["owner_account_id"] is not None and c.execute(
+                "SELECT disabled FROM accounts WHERE id=?", (r["owner_account_id"],)).fetchone()[0]
+            if r["disabled"] or owner_off:
+                return 401, "this account is paused or disabled"
+            c.execute("UPDATE credentials SET used_at=?, last_used_at=? WHERE id=?", (t, t, r["id"]))
+            access, refresh = new_token(), REFRESH_PREFIX + secrets.token_urlsafe(32)
+            for tok, kind, exp in ((access, "access", t + ACCESS_MINUTES * 60), (refresh, "refresh", t + REFRESH_DAYS * 86400)):
+                c.execute("INSERT INTO credentials(account_id, token_hash, label, created_by, created_at, kind, expires_at, family) "
+                          "VALUES(?,?,?,?,?,?,?,?)", (r["account_id"], hash_token(tok), r["label"], r["created_by"], t, kind, exp, r["family"]))
+            c.execute("UPDATE accounts SET last_seen_at=? WHERE id=?", (t, r["account_id"]))
+            return 200, {"access_token": access, "refresh_token": refresh, "expires_in": ACCESS_MINUTES * 60,
+                         "refresh_expires_in": REFRESH_DAYS * 86400}
+        status, out = self.write(fn, notify=True)
+        if status != 200:
+            raise ApiError(status, out)
+        return out
+
+    def _sweep_credentials(self, c, t):
+        """Expired access tokens and old used refresh tokens are kept a while (for reuse detection), then dropped."""
+        c.execute("DELETE FROM credentials WHERE kind='access' AND expires_at < ?", (t - 86400,))
+        c.execute("DELETE FROM credentials WHERE kind='refresh' AND (used_at < ? OR expires_at < ?)",
+                  (t - REFRESH_DAYS * 86400, t - REFRESH_DAYS * 86400))
+
+    def _create_account(self, c, name, kind, owner_account_id, by_account, server_admin=False, with_token=True, refresh=False):
         name = check_name(name)
         if kind not in ("human", "agent"):
             raise ApiError(400, "kind must be 'human' or 'agent'")
@@ -675,7 +753,7 @@ class Store:
                          int(server_admin and kind == "human"), now()))
         self.audit(c, by_account, "account.created", account_id=cur.lastrowid, name=name, kind=kind,
                    owner_account_id=owner_account_id)
-        return cur.lastrowid, (self._issue_credential(c, cur.lastrowid, by_account, "first token") if with_token else None)
+        return cur.lastrowid, (self._issue_credential(c, cur.lastrowid, by_account, "first token", refresh=refresh) if with_token else None)
 
     def create_account(self, name, kind, owner=None, server_admin=False):
         """CLI path. Returns (account_id, token)."""
@@ -728,7 +806,7 @@ class Store:
 
         def fn(c):
             a = self._account_target(c, acct, target)
-            token = self._issue_credential(c, a["id"], acct["id"], label, keep)
+            token = self._issue_credential(c, a["id"], acct["id"], label, keep, refresh=a["kind"] == "agent")
             for m in c.execute("SELECT id, space_id FROM members WHERE account_id=? AND revoked=0", (a["id"],)).fetchall():
                 self.event(c, m["space_id"], self._actor_in(c, m["space_id"], acct["id"]), "member.token_issued",
                            {"member": self.brief(c, m["id"]), "others_revoked": not keep})
@@ -773,7 +851,8 @@ class Store:
         row = self.read(lambda c: c.execute(
             "SELECT a.*, cr.id AS credential_id, cr.last_used_at FROM credentials cr "
             "JOIN accounts a ON a.id=cr.account_id "
-            "WHERE cr.token_hash=? AND cr.revoked_at IS NULL AND a.disabled=0", (h,)).fetchone())
+            "WHERE cr.token_hash=? AND cr.revoked_at IS NULL AND a.disabled=0 AND cr.kind IN ('static','access') "
+            "AND (cr.expires_at IS NULL OR cr.expires_at > ?)", (h, now())).fetchone())
         if row is None:
             return None
         acct = dict(row)
@@ -822,17 +901,26 @@ class Store:
             return None
         t = now()
         row = self.read(lambda c: c.execute(
-            "SELECT a.*, s.id AS session_id, s.last_used_at AS session_used FROM sessions s JOIN accounts a ON a.id=s.account_id "
+            "SELECT a.*, s.id AS session_id, s.last_used_at AS session_used, s.created_at AS session_created, "
+            "s.expires_at AS session_expires FROM sessions s JOIN accounts a ON a.id=s.account_id "
             "WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>? AND a.disabled=0 AND a.kind='human'",
             (hash_token(token), t)).fetchone())
         if row is None:
             return None
         acct = dict(row)
-        if acct["session_used"] is None or t - acct["session_used"] > SEEN_WRITE_EVERY:
+        acct["session_extended"] = False
+        # The session slides: used, it lasts SESSION_DAYS from now (moved at most daily), but never past
+        # SESSION_MAX_DAYS from the passkey sign-in.
+        new_exp = min(acct["session_created"] + SESSION_MAX_DAYS * 86400, t + SESSION_DAYS * 86400)
+        extend = new_exp - acct["session_expires"] > 86400
+        if extend or acct["session_used"] is None or t - acct["session_used"] > SEEN_WRITE_EVERY:
             def touch(c):
-                c.execute("UPDATE sessions SET last_used_at=? WHERE id=?", (t, acct["session_id"]))
+                c.execute("UPDATE sessions SET last_used_at=?, expires_at=MAX(expires_at, ?) WHERE id=?",
+                          (t, new_exp if extend else 0, acct["session_id"]))
                 c.execute("UPDATE accounts SET last_seen_at=? WHERE id=?", (t, acct["id"]))
             self.write(touch, notify=False)
+            acct["session_extended"] = extend
+            acct["session_max_age"] = int(new_exp - t)
         return acct
 
     def end_session(self, acct, everywhere=False):
@@ -1194,10 +1282,12 @@ class Store:
         if a["kind"] == "agent":
             o = c.execute("SELECT id, name FROM accounts WHERE id=?", (a["owner_account_id"],)).fetchone()
             out["owner"] = {"id": o["id"], "name": o["name"]} if o else None
-        creds = c.execute("SELECT id, label, created_at, last_used_at FROM credentials "
-                          "WHERE account_id=? AND revoked_at IS NULL ORDER BY id", (a["id"],)).fetchall()
+        creds = c.execute("SELECT id, label, created_at, last_used_at, kind, expires_at FROM credentials "
+                          "WHERE account_id=? AND revoked_at IS NULL AND used_at IS NULL AND kind IN ('static','refresh') "
+                          "AND (expires_at IS NULL OR expires_at > ?) ORDER BY id", (a["id"], now())).fetchall()
         out["active_tokens"] = [{"id": r["id"], "label": r["label"], "created_at": iso(r["created_at"]),
-                                 "last_used_at": iso(r["last_used_at"])} for r in creds]
+                                 "last_used_at": iso(r["last_used_at"]), "kind": r["kind"],
+                                 "expires_at": iso(r["expires_at"])} for r in creds]
         return out
 
     @classmethod
@@ -1449,7 +1539,7 @@ class Store:
                 owner_acc = None
                 if kind == "agent":
                     owner_acc = acct["id"]   # you can only create agents that are yours
-                aid, token = self._create_account(c, body.get("name"), kind, owner_acc, acct["id"])
+                aid, token = self._create_account(c, body.get("name"), kind, owner_acc, acct["id"], refresh=kind == "agent")
                 a = c.execute("SELECT * FROM accounts WHERE id=?", (aid,)).fetchone()
             r = role or ("planner" if a["kind"] == "human" else "member")
             if not admin:
@@ -3673,6 +3763,9 @@ class Store:
                     "SELECT 1 FROM todos t JOIN members m ON m.id=t.claimed_by WHERE t.deleted=0 AND m.kind='agent' "
                     "AND t.status IN ('in_progress','blocked') LIMIT 1").fetchone()):
                 self.write(lambda c: self._sweep_claims(c, t), notify=True)
+        if t - self.last_credential_sweep >= 3600:
+            self.last_credential_sweep = t
+            self.write(lambda c: self._sweep_credentials(c, t), notify=False)
         if t - self.last_coordinator_check >= 60:
             self.last_coordinator_check = t
             if self.read(lambda c: self._failover_due(c, t)):
@@ -3847,6 +3940,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def send_json(self, status, obj, extra=None):
+        if getattr(self, "slide_cookie", None) and not (extra and "Set-Cookie" in extra) and status < 400:
+            extra = dict(extra or {}, **{"Set-Cookie": self.slide_cookie})
+        self.slide_cookie = None
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -3999,9 +4095,9 @@ class Handler(BaseHTTPRequestHandler):
             ip = self.headers.get("CF-Connecting-IP") or ip
         return ip
 
-    def session_cookie(self, token, clear=False):
+    def session_cookie(self, token, clear=False, max_age=None):
         secure = "; Secure" if (self.server.origin or "").startswith("https://") else ""
-        age = 0 if clear else SESSION_DAYS * 86400
+        age = 0 if clear else (max_age if max_age is not None else SESSION_DAYS * 86400)
         return f"{SESSION_COOKIE}={'' if clear else token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{secure}"
 
     def cookie_token(self):
@@ -4043,6 +4139,8 @@ class Handler(BaseHTTPRequestHandler):
         if acct is not None:
             self.via_cookie = True
             self.check_same_origin()
+            if acct.get("session_extended"):   # the browser's cookie slides with the session
+                self.slide_cookie = self.session_cookie(cookie, max_age=acct["session_max_age"])
         return acct
 
     AUTH_ROUTES = [
@@ -4055,6 +4153,7 @@ class Handler(BaseHTTPRequestHandler):
         ("POST", r"/api/auth/login/options", "login_options", "public"),
         ("POST", r"/api/auth/login/verify", "login_verify", "public"),
         ("POST", r"/api/auth/logout", "logout", "required"),
+        ("POST", r"/api/auth/refresh", "refresh", "public"),
         ("GET", r"/api/auth/passkeys", "passkeys", "required"),
         ("DELETE", r"/api/auth/passkeys/(?P<pid>\d{1,15})", "remove_passkey", "required"),
         ("POST", r"/api/auth/device-link", "device_link", "required"),
@@ -4112,6 +4211,8 @@ class Handler(BaseHTTPRequestHandler):
         elif name == "login_verify":
             token, out = st.login_verify(body, self.rp())
             extra = {"Set-Cookie": self.session_cookie(token)}
+        elif name == "refresh":
+            out = st.refresh_token(body)
         elif name == "logout":
             out = st.end_session(acct, everywhere=body.get("everywhere") is True)
             extra = {"Set-Cookie": self.session_cookie("", clear=True)}

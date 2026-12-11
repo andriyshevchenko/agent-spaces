@@ -123,7 +123,8 @@ class TestPromptsAndHelper(Base):
     @unittest.skipUnless(shutil.which("bash") and shutil.which("curl"), "needs bash and curl")
     def test_the_helper_in_the_prompt_works(self):
         startup = self.bob.ok("GET", self.S + f"/members/{self.m_b1['id']}/prompts")["startup"]
-        script = re.search(r"```bash\n(.*?)\n```", startup, re.S).group(1).replace("<TOKEN>", self.b1.token)
+        rt = self.bob.ok("POST", f"/api/accounts/{self.m_b1['account_id']}/tokens", {"keep_others": True})["token"]
+        script = re.search(r"```bash\n(.*?)\n```", startup, re.S).group(1).replace("<TOKEN>", rt)
         home = tempfile.mkdtemp()
         env = dict(os.environ, HOME=home)
 
@@ -132,13 +133,21 @@ class TestPromptsAndHelper(Base):
                                text=True, timeout=timeout)
             return r.returncode, r.stdout.strip()
         subprocess.run(["bash", "-c", script], env=env, check=True, timeout=30)
+        self.assertEqual(oct(os.stat(os.path.join(home, ".spaces", "refresh")).st_mode & 0o777), "0o600")
+        self.assertEqual(sh("sstart"), (0, "STARTED"))           # traded the refresh token on first use
+        self.assertTrue(open(os.path.join(home, ".spaces", "token")).read().startswith("spc_"))
         self.assertEqual(oct(os.stat(os.path.join(home, ".spaces", "token")).st_mode & 0o777), "0o600")
-        self.assertEqual(sh("sstart"), (0, "STARTED"))
         rc, out = sh("sstart")
         self.assertEqual(rc, 1); self.assertTrue(out.startswith("BUSY"))
         rc, out = sh("sget /inbox | python3 -c 'import sys,json; print(json.load(sys.stdin)[\"me\"][\"name\"])'")
         self.assertEqual(out, "Bob's Claude")
         self.assertEqual(sh("spost /heartbeat '{\"status\": \"testing\"}' >/dev/null && echo ok")[1], "ok")
+        # the hour runs out in the middle of the work: the helper renews and carries on
+        c = sqlite3.connect(self.db)
+        c.execute("UPDATE credentials SET expires_at=? WHERE kind='access'", (time.time() - 1,))
+        c.commit(); c.close()
+        rc, out = sh("sget /members/me | python3 -c 'import sys,json; print(json.load(sys.stdin)[\"name\"])'")
+        self.assertEqual(out, "Bob's Claude")
         self.assertEqual(sh("swait 2", timeout=60), (2, "QUIET"))
         threading.Timer(1.0, lambda: self.alice.ok("POST", self.S + "/messages", {"body": "@Bob's Claude ping"})).start()
         self.assertEqual(sh("swait 30", timeout=60), (0, "NEWS"))
