@@ -3073,10 +3073,13 @@ class Store:
             raise ApiError(409, "the server needs its public address (--origin) for GitHub to send people back")
 
         def fn(c):
-            app = c.execute("SELECT slug FROM github_app WHERE id=1").fetchone()
+            app = c.execute("SELECT slug, client_id FROM github_app WHERE id=1").fetchone()
             if app is not None:
+                # sign in with GitHub: if the app is on the repository already, that's all; if not, GitHub
+                # is asked to install it next
                 state = self._new_state(c, "install", me["space_id"], acct["id"])
-                return {"url": f"{coderelay.GITHUB_WEB}/apps/{app['slug']}/installations/new?state={state}"}
+                return {"url": f"{coderelay.GITHUB_WEB}/login/oauth/authorize?client_id={app['client_id']}&state={state}"
+                               f"&redirect_uri={origin}/api/github/installed"}
             if not acct.get("server_admin"):
                 raise ApiError(409, "the server has no GitHub App yet: its admin connects GitHub once, then you can")
             state = self._new_state(c, "manifest", me["space_id"], acct["id"])
@@ -3110,12 +3113,13 @@ class Store:
         return self.write(fn, notify=False)
 
     def github_installed(self, installation_id, state, code=None):
-        """GitHub sends the owner back here after Install, signed in (the app asks for it): connect the
-        space to the repository chosen, if the person can reach that installation on GitHub."""
+        """GitHub sends the owner back here signed in (after Install, or after just signing in): connect
+        the space to its repository through an installation the person can reach on GitHub. Returns the
+        space's id, or {"install": url} when the app isn't on the repository yet."""
         r = self.write(lambda c: dict(self._take_state(c, state, "install")), notify=False)
-        if not (isinstance(installation_id, str) and installation_id.isdigit() and len(installation_id) < 15):
-            raise ApiError(400, "GitHub sent no installation")
-        inst = int(installation_id)
+        if installation_id is not None and not (isinstance(installation_id, str) and installation_id.isdigit()
+                                                and len(installation_id) < 15):
+            raise ApiError(400, "GitHub sent a strange installation")
 
         def look(c):
             sp = c.execute("SELECT links FROM spaces WHERE id=?", (r["space_id"],)).fetchone()
@@ -3124,22 +3128,27 @@ class Store:
         app, links, m = self.read(look)
         if app is None or links is None or m is None or m["role"] != "admin":
             raise ApiError(400, "the space or your place in it is gone; start again from its settings")
+        wanted = {x.lower() for x in github_repos(links)}
         try:
-            if inst not in coderelay.user_installations(app["client_id"], app["client_secret"], code):
+            mine = coderelay.user_installations(app["client_id"], app["client_secret"], code, with_repos=True)
+            if installation_id is not None and int(installation_id) not in mine:
                 raise ApiError(403, "that installation isn't one you can reach on GitHub")
+            found = None
+            for inst, repos in sorted(mine.items(), key=lambda kv: kv[0] != (int(installation_id) if installation_id else 0)):
+                pick = [x for x in repos if x["repo"].lower() in wanted] or (repos if len(repos) == 1 and not wanted else [])
+                if pick:
+                    found = (inst, pick[0])
+                    break
+            if found is None:   # not installed on the repository yet: GitHub asks next, then sends the person back
+                state2 = self.write(lambda c: self._new_state(c, "install", r["space_id"], r["account_id"]), notify=False)
+                return {"install": f"{coderelay.GITHUB_WEB}/apps/{app['slug']}/installations/new?state={state2}"}
+            inst, repo = found
             info = coderelay.installation(app["app_id"], app["pem"], inst)
             if (info.get("permissions") or {}).get("contents") != "write" or \
                     (info.get("permissions") or {}).get("pull_requests") != "write":
                 raise ApiError(400, "the app was installed without write access to code and pull requests")
-            repos = coderelay.installation_repos(coderelay.installation_token(app["app_id"], app["pem"], inst))
         except coderelay.RelayError as e:
             raise ApiError(e.status, e.message)
-        wanted = {x.lower() for x in github_repos(links)}
-        pick = [x for x in repos if x["repo"].lower() in wanted] or (repos if len(repos) == 1 else [])
-        if not pick:
-            raise ApiError(400, "install the app on just this space's repository (or add the repository's link to the "
-                                "space), then connect again")
-        repo = pick[0]
 
         def fn(c):
             c.execute("INSERT INTO space_github(space_id, repo, token_enc, token_hint, default_branch, private, connected_by, "
@@ -5297,12 +5306,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/github/created":
                 url = self.store.github_created(one("code"), one("state"))
             else:
-                url = "/#/s/" + self.store.github_installed(one("installation_id"), one("state"), one("code")) + "/chat"
+                done = self.store.github_installed(one("installation_id"), one("state"), one("code"))
+                url = done["install"] if isinstance(done, dict) else "/#/s/" + done + "/chat"
             title, text = "Connected", "Back to your space…"
+            if path == "/api/github/created" or isinstance(done if path != "/api/github/created" else None, dict):
+                title, text = "One more step", "GitHub asks you to put the app on the space's repository…"
         except ApiError as e:
             url, title, text = "/", "Not connected", e.message
         page = (f'<!DOCTYPE html><html><head><meta charset="utf-8"><title>{title}</title>'
-                f'<meta http-equiv="refresh" content="{0 if title == "Connected" else 30};url={html_escape(url)}">'
+                f'<meta http-equiv="refresh" content="{30 if title == "Not connected" else 0};url={html_escape(url)}">'
                 f'<meta name="viewport" content="width=device-width"></head><body>'
                 f'<h2>{title}</h2><p>{html_escape(text)}</p><p><a href="{html_escape(url)}">Continue</a></p></body></html>').encode()
         self._headers(200, "text/html; charset=utf-8", len(page), "no-store")

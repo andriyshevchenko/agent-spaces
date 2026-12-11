@@ -320,9 +320,9 @@ def convert_manifest(code):
             "client_id": d["client_id"], "client_secret": d["client_secret"]}
 
 
-def user_installations(client_id, client_secret, code):
+def user_installations(client_id, client_secret, code, with_repos=False):
     """The installations the person who just came back from GitHub can reach: their sign-in code is
-    traded for a user token (used once, then dropped)."""
+    traded for a user token (used only now). With with_repos, {installation id: [owner/name, ...]}."""
     if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", code):
         raise RelayError(400, "GitHub sent no sign-in code: connect again from the space's settings")
     req = urllib.request.Request(GITHUB_OAUTH + "/login/oauth/access_token", method="POST",
@@ -344,7 +344,15 @@ def user_installations(client_id, client_secret, code):
         if len(d.get("installations", [])) < 100:
             break
         page += 1
-    return ids
+    if not with_repos:
+        return ids
+    out = {}
+    for inst in ids:
+        st, d = api("GET", f"/user/installations/{inst}/repositories?per_page=100", tok)
+        if st == 200 and isinstance(d, dict):
+            out[inst] = [{"repo": r["full_name"], "default_branch": r.get("default_branch") or "main",
+                          "private": bool(r.get("private"))} for r in d.get("repositories", [])]
+    return out
 
 
 def installation(app_id, pem, inst_id):

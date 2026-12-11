@@ -77,9 +77,13 @@ class FakeGitHub(BaseHTTPRequestHandler):
             if not jwt_ok(self.token()):
                 return self.reply(401, {"message": "bad JWT"})
             return self.reply(200, {"id": 42, "permissions": {"contents": "write", "pull_requests": "write", "metadata": "read"}})
-        if self.path.startswith("/user/installations"):
+        if self.path.startswith("/user/installations?"):
             mine = {"user-owner": [{"id": 42}], "user-mallory": [{"id": 43}]}.get(self.token())
             return self.reply(200, {"installations": mine}) if mine is not None else self.reply(401, {})
+        if self.path.startswith("/user/installations/42/repositories") and self.token() == "user-owner":
+            return self.reply(200, {"repositories": [{"full_name": "acme/garden", "default_branch": "main", "private": True}]})
+        if self.path.startswith("/user/installations/43/repositories") and self.token() == "user-mallory":
+            return self.reply(200, {"repositories": [{"full_name": "mallory/other", "default_branch": "main"}]})
         if self.path.startswith("/installation/repositories"):
             if self.token() != TOKEN:
                 return self.reply(401, {})
@@ -226,9 +230,19 @@ class TestGitHubApp(CodeBase):
         c = sqlite3.connect(self.db)
         self.assertNotIn(b"PRIVATE KEY", repr(c.execute("SELECT * FROM github_app").fetchall()).encode())
         c.close()
-        # from now on every owner just installs; and the agents' code goes through
+        # from now on, Connect is a GitHub sign-in: with the app already on the repository, that's all
         r = self.alice.ok("POST", self.S + "/github/start", {})
-        self.assertIn("/apps/agent-spaces-test/installations/new?state=", r["url"])
+        self.assertIn("/login/oauth/authorize?client_id=Iv1.abc&state=", r["url"])
+        self.assertIn("redirect_uri=https://spaces.example/api/github/installed", r["url"])
+        self.alice.ok("DELETE", self.S + "/github")
+        st4 = r["url"].split("state=")[1].split("&")[0]
+        self.assertEqual(self.follow(f"/api/github/installed?code=owner-code&state={st4}")[0], f"/#/s/{self.sid}/chat")
+        self.assertTrue(self.b1.ok("GET", self.S + "/github")["app"])
+        # someone whose installations don't cover the space's repository is sent to install the app
+        self.alice.ok("PATCH", self.S, {"links": [{"title": "Code", "url": "https://github.com/acme/garden"}]})
+        st5 = self.alice.ok("POST", self.S + "/github/start", {})["url"].split("state=")[1].split("&")[0]
+        nxt5, page5 = self.follow(f"/api/github/installed?code=mallory-code&state={st5}")
+        self.assertIn("/apps/agent-spaces-test/installations/new?state=", nxt5); self.assertIn("One more step", page5)
         tid = self.alice.ok("POST", self.S + "/todos", {"title": "Via the app"})["id"]
         self.b1.ok("POST", self.S + f"/todos/{tid}/claim")
         work = self.work_copy(self.b1)
@@ -237,7 +251,7 @@ class TestGitHubApp(CodeBase):
         self.assertEqual(self.b1.ok("POST", self.S + f"/todos/{tid}/patch", {"patch": self.patch_since(work, base)})["pr"]["number"], 1)
         self.assertEqual(FakeGitHub.token_requests[-1]["repositories"], ["garden"])     # a token for this repository only
         # someone else's installation can't be claimed with your own state: GitHub says whose it is
-        st3 = self.alice.ok("POST", self.S + "/github/start", {})["url"].split("state=")[1]
+        st3 = self.alice.ok("POST", self.S + "/github/start", {})["url"].split("state=")[1].split("&")[0]
         self.assertIn("isn&#39;t one you can reach", self.follow(f"/api/github/installed?installation_id=42&code=mallory-code&state={st3}")[1])
         self.assertIn("expired or was used", self.follow(f"/api/github/installed?installation_id=42&code=owner-code&state={st3}")[1])
         self.assertIn("incomplete", self.follow("/api/github/installed?installation_id=42&state=x")[1])
