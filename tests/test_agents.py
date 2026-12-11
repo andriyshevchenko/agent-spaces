@@ -208,20 +208,14 @@ class TestPromptsAndHelper(Base):
         self.assertEqual(self.bob.st("GET", self.S + "/members/me/task"), 400)
         self.assertEqual(self.b1.st("GET", self.S + "/members/me/task?agent=x"), 400)
 
-    def test_the_claude_bootstrap_attaches_the_spaces_repositories_first(self):
-        u = self.S + f"/members/{self.m_b1['id']}/prompts"
-        self.assertNotIn("GitHub repositories", self.bob.ok("GET", u)["startup"])   # no repos linked
-        self.alice.ok("PATCH", self.S, {"links": [{"title": "Code", "url": "https://github.com/acme/garden.git"},
-                                                  {"title": "Docs", "url": "https://example.com/docs"},
-                                                  {"title": "Again", "url": "https://github.com/acme/garden/pulls"}]})
-        p = self.bob.ok("GET", u)["startup"]
-        self.assertIn("attach the space's GitHub repositories to this session: `acme/garden`.", p)
-        self.assertLess(p.index("attach the space's"), p.index("Create a scheduled task"))
-        self.assertNotIn("REPO_STEP", p); self.assertNotIn("<REPOS>", p)
+    def test_bootstraps_need_no_github_access(self):
+        self.alice.ok("PATCH", self.S, {"links": [{"title": "Code", "url": "https://github.com/acme/garden"}]})
+        for kind in ("claude", "chatgpt", "other"):
+            p = self.bob.ok("GET", self.S + f"/members/{self.m_b1['id']}/prompts?agent={kind}")["startup"]
+            self.assertNotIn("REPO", p); self.assertNotIn("add_repo", p)
         self.assertEqual(spaces.github_repos([{"url": u} for u in (
             "https://github.com/orgs/acme/teams", "HTTPS://GITHUB.COM/Acme/Garden", "https://github.com/acme/garden",
             "https://github.com/acme/.git", "https://github.com/topics/x", "https://gitlab.com/a/b")]), ["Acme/Garden"])
-        self.assertIn("can work with the space's repositories: `acme/garden`.", self.bob.ok("GET", u + "?agent=chatgpt")["startup"])
 
     def test_protocol_is_served(self):
         st, body, hd = self.bob.call("GET", "/protocol.md")
@@ -239,7 +233,7 @@ class TestPromptsAndHelper(Base):
         r = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.stdout.strip(), "READY", r.stdout + r.stderr)
         run_md = open(os.path.join(home, ".spaces", "run.md")).read()
-        self.assertIn("agent/bobs-claude/", run_md); self.assertIn("one short line", run_md)
+        self.assertIn("ssend", run_md); self.assertIn("one short line", run_md)
         self.assertNotIn("update your scheduled task", run_md)                  # its task is the current one
         self.assertIn("sckput", run_md)
         self.assertNotIn(rt, run_md); self.assertNotIn("<", re.sub(r"<<'SH'|<last read>|<inbox cursor>|<todo-id>|<[a-z ]+>", "", run_md).split("```")[0])
@@ -274,6 +268,10 @@ class TestPromptsAndHelper(Base):
         r = subprocess.run(["bash", "-c", upd_script], env=env, capture_output=True, text=True, timeout=30)
         self.assertTrue(r.stdout.startswith("TASK LIMITS CHANGED"), r.stdout)
         self.assertFalse(os.path.exists(os.path.join(home, ".spaces", "task.md")))
+        self.assertEqual(sh("scheck yes")[1], "CHECKED")
+        ck = self.bob.ok("GET", self.S + f"/members/{self.m_b1['id']}")["checks"]["checks"]
+        self.assertEqual((ck["server"], ck["schedule"], ck["code"]), (True, True, "no GitHub connection yet"))
+        self.assertIn("NO GITHUB", sh("scode 1")[1])
         self.assertIn("CHECKPOINT", sh("sckget")[1])
         ck = os.path.join(home, ".spaces", "checkpoint.md")
         self.assertIn("## Next run: start here", open(ck).read())

@@ -20,6 +20,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import sys
 import threading
@@ -31,11 +32,12 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import passkeys  # noqa: E402  (next to this file)
+import coderelay  # noqa: E402
 
 VERSION = "5.1.0"
 AGENT_MIN_ROUND = 30          # minutes: each round of a debate an agent opens
 MAX_VOTE_CHANGES = 10         # per voter per debate
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 MODES = ("council", "hierarchy")   # how a space decides; fixed when the space is created
 MAX_CHAIN = 400               # steps followed up a chain of command
 
@@ -82,6 +84,7 @@ LEASE_DEFAULT_MINUTES = 20   # an agent's session lease; it renews while it work
 MAX_LEASE_MINUTES = 120
 
 MAX_BODY = 64 * 1024
+PATCH_BODY = 3 * 1024 * 1024   # a patch sent through the space (coderelay.MAX_PATCH, JSON-encoded)
 MAX_MESSAGE = 8000
 MAX_TITLE = 300
 MAX_TEXT = 20000
@@ -200,7 +203,27 @@ CREATE TABLE IF NOT EXISTS members(
   session_id TEXT,
   session_until REAL,
   model TEXT,
+  checks TEXT,
+  checks_at REAL,
   UNIQUE(space_id, account_id)
+);
+CREATE TABLE IF NOT EXISTS space_github(
+  space_id TEXT PRIMARY KEY REFERENCES spaces(id) ON DELETE CASCADE,
+  repo TEXT NOT NULL,
+  token_enc TEXT NOT NULL,
+  token_hint TEXT NOT NULL,
+  default_branch TEXT NOT NULL,
+  private INTEGER NOT NULL DEFAULT 0,
+  connected_by INTEGER,
+  connected_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS todo_code(
+  todo_id INTEGER PRIMARY KEY REFERENCES todos(id) ON DELETE CASCADE,
+  branch TEXT NOT NULL,
+  pr_number INTEGER,
+  pr_url TEXT,
+  commits INTEGER NOT NULL DEFAULT 0,
+  updated_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS todos(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -443,6 +466,11 @@ MIGRATE_TO_6_CREDENTIALS = (
     "ALTER TABLE credentials ADD COLUMN family TEXT",
     "ALTER TABLE credentials ADD COLUMN used_at REAL",
 )
+# Version 9: code through the space (one GitHub connection per space), agents' start-up checks.
+MIGRATE_TO_9_MEMBERS = (
+    "ALTER TABLE members ADD COLUMN checks TEXT",
+    "ALTER TABLE members ADD COLUMN checks_at REAL",
+)
 # Version 8: an agent says which model it runs on.
 MIGRATE_TO_8_MEMBERS = (
     "ALTER TABLE members ADD COLUMN model TEXT",
@@ -681,12 +709,13 @@ class Store:
         try:
             c.execute("PRAGMA journal_mode=WAL")
             v = c.execute("PRAGMA user_version").fetchone()[0]
-            if v in (2, 3, 4, 5, 6, 7):   # 2 gains teams and debates; 2-3 the hierarchy mode; 2-4 leases; 2-5 token refresh; 2-6 keys per space; all models
+            if v in (2, 3, 4, 5, 6, 7, 8):   # 2 gains teams and debates; 2-3 hierarchy; 2-4 leases; 2-5 refresh; 2-6 keys per space; 2-7 models; all checks
                 c.execute("BEGIN IMMEDIATE")
                 for sql in (MIGRATE_2_TO_3 if v == 2 else ()) + (MIGRATE_TO_4_SPACES if v < 4 else ()) + \
                         (MIGRATE_3_TO_4_DEBATES if v == 3 else ()) + (MIGRATE_TO_5_MEMBERS if v < 5 else ()) + \
                         (MIGRATE_TO_6_CREDENTIALS if v < 6 else ()) + \
-                        (MIGRATE_TO_7_CREDENTIALS if v < 7 else ()) + MIGRATE_TO_8_MEMBERS:
+                        (MIGRATE_TO_7_CREDENTIALS if v < 7 else ()) + (MIGRATE_TO_8_MEMBERS if v < 8 else ()) + \
+                        MIGRATE_TO_9_MEMBERS:
                     c.execute(sql)
                 # claim_ttl_hours became claim_ttl_minutes; keep each space's choice (0 stays "never")
                 for sp_id, raw in c.execute("SELECT id, settings FROM spaces").fetchall():
@@ -1539,6 +1568,8 @@ class Store:
                 out["boss"] = {"id": b["id"], "name": b["name"]} if b else None   # None: answers to people
             out["autonomous"] = bool(r["autonomous"])
             out["model"] = r["model"]
+            ck = json.loads(r["checks"]) if r["checks"] else None
+            out["checks"] = dict(ck, at=iso(r["checks_at"])) if ck else None
             g = c.execute("SELECT MAX(version) FROM guardrails WHERE member_id=?", (r["id"],)).fetchone()[0]
             out["guardrails_version"] = g or 0
             dis = c.execute("SELECT disabled FROM accounts WHERE id=?", (r["account_id"],)).fetchone()
@@ -1558,7 +1589,8 @@ class Store:
         return {"id": r["id"], "title": r["title"], "description": r["description"], "status": r["status"],
                 "priority": r["priority"], "claimed_by": cls.brief(c, r["claimed_by"]), "notes": r["notes"],
                 "link": r["link"], "position": r["position"], "created_by": cls.brief(c, r["created_by"]),
-                "created_at": iso(r["created_at"]), "updated_at": iso(r["updated_at"])}
+                "created_at": iso(r["created_at"]), "updated_at": iso(r["updated_at"]),
+                "branch": (c.execute("SELECT branch FROM todo_code WHERE todo_id=?", (r["id"],)).fetchone() or [None])[0]}
 
     @classmethod
     def message_out(cls, c, r, viewer=None):
@@ -2511,6 +2543,8 @@ class Store:
             c.execute("UPDATE members SET team_id=NULL WHERE space_id=?", (sid,))
             c.execute("UPDATE teams SET lead_id=NULL WHERE space_id=?", (sid,))
             c.execute("DELETE FROM teams WHERE space_id=?", (sid,))
+            c.execute("DELETE FROM todo_code WHERE todo_id IN (SELECT id FROM todos WHERE space_id=?)", (sid,))
+            c.execute("DELETE FROM space_github WHERE space_id=?", (sid,))
             c.execute("DELETE FROM todos WHERE space_id=?", (sid,))
             c.execute("DELETE FROM messages WHERE space_id=?", (sid,))
             c.execute("DELETE FROM events WHERE space_id=?", (sid,))
@@ -2520,6 +2554,7 @@ class Store:
             c.execute("DELETE FROM members WHERE space_id=?", (sid,))
             c.execute("DELETE FROM spaces WHERE id=?", (sid,))
             self.audit(c, by_account, "space.deleted", space_id=sid)
+            shutil.rmtree(os.path.join(self.repos_root(), re.sub(r"[^A-Za-z0-9_.-]", "_", sid) + ".git"), ignore_errors=True)
             with self.cache_lock:
                 self.event_cache.clear()
             return {"id": sid, "deleted": True}
@@ -2881,6 +2916,185 @@ class Store:
                 c.execute("UPDATE members SET session_id=NULL, session_until=NULL WHERE id=?", (me["id"],))
                 return {"ended": True}
             return {"ended": False}
+        return self.write(fn, notify=False)
+
+    # -- code through the space ----------------------------------------------------------------
+    def repos_root(self):
+        return os.path.join(os.path.dirname(os.path.abspath(self.path)), "repos")
+
+    def _fernet(self, c=None):
+        """Tokens are encrypted with a key kept in a file next to the database, not in it: a copied
+        database or a backup alone doesn't give the tokens away."""
+        from cryptography.fernet import Fernet
+        path = os.path.join(os.path.dirname(os.path.abspath(self.path)), "secret.key")
+        try:
+            with open(path, "rb") as f:
+                key = f.read().strip()
+        except FileNotFoundError:
+            key = Fernet.generate_key()
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(key)
+        return Fernet(key)
+
+    def github_info(self, me):
+        """The space's GitHub connection, as everyone in the space may see it (never the token)."""
+        r = self.read(lambda c: c.execute("SELECT * FROM space_github WHERE space_id=?", (me["space_id"],)).fetchone())
+        if r is None:
+            return {"connected": False}
+        return {"connected": True, "repo": r["repo"], "default_branch": r["default_branch"], "private": bool(r["private"]),
+                "token_hint": r["token_hint"], "connected_at": iso(r["connected_at"]),
+                "connected_by": self.read(lambda c: self.brief(c, self._actor_in(c, me["space_id"], r["connected_by"])))}
+
+    def set_github(self, me, body):
+        """A space owner connects the space to one GitHub repository, once: the server keeps the token
+        (encrypted) and opens pull requests with it; agents never get it."""
+        if me["role"] != "admin":
+            raise ApiError(403, "only the space's owners connect GitHub")
+        if set(body) - {"repo", "token"}:
+            raise ApiError(400, "send {repo: \"owner/name\", token: \"github_pat_...\"}")
+        token = body.get("token")
+        if not isinstance(token, str) or not 20 <= len(token.strip()) <= 300:
+            raise ApiError(400, "send the GitHub token (a fine-grained personal access token for that repository)")
+        token = token.strip()
+        try:
+            repo = coderelay.check_repo(body.get("repo"))
+            access = coderelay.check_access(repo, token)
+        except coderelay.RelayError as e:
+            raise ApiError(e.status, e.message)
+
+        def fn(c):
+            enc = self._fernet(c).encrypt(token.encode()).decode()
+            c.execute("INSERT INTO space_github(space_id, repo, token_enc, token_hint, default_branch, private, connected_by, "
+                      "connected_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(space_id) DO UPDATE SET repo=excluded.repo, "
+                      "token_enc=excluded.token_enc, token_hint=excluded.token_hint, default_branch=excluded.default_branch, "
+                      "private=excluded.private, connected_by=excluded.connected_by, connected_at=excluded.connected_at",
+                      (me["space_id"], repo, enc, "…" + token[-4:], access["default_branch"], int(access["private"]),
+                       me["account_id"], now()))
+            self.audit(c, me["account_id"], "space.github_connected", space_id=me["space_id"], repo=repo)
+            self.event(c, me["space_id"], me["id"], "space.github", {"repo": repo, "connected": True})
+        self.write(fn)
+        return self.github_info(me)
+
+    def drop_github(self, me):
+        if me["role"] != "admin":
+            raise ApiError(403, "only the space's owners disconnect GitHub")
+
+        def fn(c):
+            c.execute("DELETE FROM space_github WHERE space_id=?", (me["space_id"],))
+            self.audit(c, me["account_id"], "space.github_disconnected", space_id=me["space_id"])
+            self.event(c, me["space_id"], me["id"], "space.github", {"connected": False})
+        self.write(fn)
+        return {"connected": False}
+
+    def _github(self, sid):
+        def fn(c):
+            r = c.execute("SELECT * FROM space_github WHERE space_id=?", (sid,)).fetchone()
+            if r is None:
+                return None
+            return {"repo": r["repo"], "base": r["default_branch"], "token": self._fernet(c).decrypt(r["token_enc"].encode()).decode()}
+        g = self.read(fn)
+        if g is None:
+            raise ApiError(409, "this space has no GitHub connection yet; a space owner connects it in the settings")
+        return g
+
+    def code_bundle(self, me, branch=None):
+        """A git bundle of the default branch (and of an agent branch, when asked): clone it to work."""
+        g = self._github(me["space_id"])
+        branches = [g["base"]]
+        if branch:
+            if not re.fullmatch(r"agent/[a-z0-9-]{1,40}/[A-Za-z0-9._-]{1,80}", branch):
+                raise ApiError(400, "branch is one of the space's agent/... branches")
+            branches.append(branch)
+        try:
+            return coderelay.bundle(self.repos_root(), me["space_id"], g["repo"], g["token"], branches), g
+        except coderelay.RelayError as e:
+            raise ApiError(e.status, e.message)
+
+    def submit_patch(self, me, todo_id, body):
+        """The agent holding a to-do sends its work as a patch; the server puts it on the to-do's branch,
+        pushes it and opens (or updates) the pull request, and the to-do goes to review."""
+        if set(body) - {"patch", "patch_b64", "title", "description"} or ("patch" in body) == ("patch_b64" in body):
+            raise ApiError(400, "send {patch (or patch_b64: the same, base64), title?, description?}")
+        if "patch_b64" in body:
+            try:
+                patch = base64.b64decode(body["patch_b64"], validate=True)
+            except (ValueError, TypeError):
+                raise ApiError(400, "patch_b64 isn't base64")
+        else:
+            patch = body["patch"].encode("utf-8") if isinstance(body["patch"], str) else b""
+        title = check_text(body.get("title"), "title", 200)
+        desc = check_text(body.get("description"), "description", 10000)
+        sid = me["space_id"]
+        g = self._github(sid)
+
+        def look(c):
+            t = self._get_todo(c, me, todo_id)
+            if t["claimed_by"] != me["id"]:
+                raise ApiError(403, "claim the to-do before you send work for it")
+            if t["status"] == "done":
+                raise ApiError(409, "this to-do is already done")
+            code = c.execute("SELECT * FROM todo_code WHERE todo_id=?", (todo_id,)).fetchone()
+            owner = c.execute("SELECT name FROM members WHERE id=?", (me["owner_id"],)).fetchone()
+            sp = c.execute("SELECT name FROM spaces WHERE id=?", (sid,)).fetchone()
+            return dict(t), (dict(code) if code else None), (owner["name"] if owner else None), sp["name"]
+        t, code, owner, space_name = self.read(look)
+        branch = code["branch"] if code else (
+            f"agent/{agent_slug(me['name'], me['id'])}/{todo_id}-" +
+            (re.sub(r"[^a-z0-9]+", "-", t["title"].lower()).strip("-")[:40].strip("-") or "work"))
+        if not code:   # the branch is the to-do's from now on, so a retry after any failure uses it again
+            self.write(lambda c: c.execute("INSERT OR IGNORE INTO todo_code(todo_id, branch, updated_at) VALUES(?,?,?)",
+                                           (todo_id, branch, now())), notify=False)
+        note = f"Sent through Agent Spaces by {me['name']}" + (f", working for {owner}" if owner else "") + \
+            f", for to-do #{todo_id} in \"{space_name}\"."
+        try:
+            pushed = coderelay.apply_patch(self.repos_root(), sid, g["repo"], g["token"], g["base"], branch,
+                                           patch, me["name"], note)
+            pr = coderelay.open_pr(g["repo"], g["token"], g["base"], branch, title or f"#{todo_id} {t['title']}",
+                                   (desc + "\n\n---\n" if desc else "") +
+                                   f"To-do #{todo_id} in the space \"{space_name}\", by the agent {me['name']}"
+                                   + (f", working for {owner}" if owner else "") + ". Opened by Agent Spaces; a person reviews and merges.")
+        except coderelay.RelayError as e:
+            raise ApiError(e.status, e.message)
+
+        def fn(c):
+            c.execute("INSERT INTO todo_code(todo_id, branch, pr_number, pr_url, commits, updated_at) VALUES(?,?,?,?,?,?) "
+                      "ON CONFLICT(todo_id) DO UPDATE SET pr_number=excluded.pr_number, pr_url=excluded.pr_url, "
+                      "commits=todo_code.commits+excluded.commits, updated_at=excluded.updated_at",
+                      (todo_id, branch, pr["number"], pr["url"], pushed["commits"], now()))
+            c.execute("UPDATE todos SET link=?, status=CASE WHEN status='done' THEN status ELSE 'review' END, updated_at=? "
+                      "WHERE id=?", (pr["url"], now(), todo_id))
+            out = self.todo_out(c, c.execute("SELECT * FROM todos WHERE id=?", (todo_id,)).fetchone())
+            self.event(c, sid, me["id"], "todo.updated", dict(out, pr=pr["number"], commits=pushed["commits"]))
+            return out
+        todo = self.write(fn)
+        return {"todo": todo, "branch": branch, "pr": pr, "commits": pushed["commits"], "files": pushed["files"]}
+
+    # -- an agent's start-up checks ----------------------------------------------------------------
+    def put_checks(self, me, body):
+        """What an agent found when it checked itself at the start of a run: {checks: {name: true/false or
+        text}, notes?}. The page shows it on the agent's card."""
+        if me["kind"] != "agent":
+            raise ApiError(400, "checks are for agents")
+        checks = body.get("checks")
+        if not isinstance(checks, dict) or not 0 < len(checks) <= 20:
+            raise ApiError(400, "send {checks: {name: true | false | \"text\"}, notes?}")
+        clean = {}
+        for k, v in checks.items():
+            if not (isinstance(k, str) and re.fullmatch(r"[a-z_]{1,30}", k)):
+                raise ApiError(400, "check names are short snake_case words")
+            if isinstance(v, bool):
+                clean[k] = v
+            elif isinstance(v, str) and len(v) <= 120 and not re.search(r"[\x00-\x1f\x7f]", v):
+                clean[k] = v
+            else:
+                raise ApiError(400, f"check '{k}' is true, false or a short line of text")
+        notes = check_text(body.get("notes"), "notes", 500)
+        data = json.dumps({"checks": clean, "notes": notes})
+
+        def fn(c):
+            c.execute("UPDATE members SET checks=?, checks_at=?, last_seen_at=? WHERE id=?", (data, now(), now(), me["id"]))
+            return {"saved": True, "ok": all(v is not False for v in clean.values())}
         return self.write(fn, notify=False)
 
     def get_checkpoint(self, me):
@@ -4332,6 +4546,12 @@ ROUTES = [
     ("GET", S + r"/members/" + ID + r"/guardrails", "get_guardrails", True),
     ("GET", S + r"/members/(?P<mid>\d{1,15})/prompts", "agent_prompts", True),
     ("GET", S + r"/instructions", "agent_instructions", True),
+    ("GET", S + r"/github", "get_github", True),
+    ("PUT", S + r"/github", "put_github", True),
+    ("DELETE", S + r"/github", "delete_github", True),
+    ("GET", S + r"/code/bundle", "code_bundle", True),
+    ("POST", S + r"/todos/(?P<tid>\d{1,15})/patch", "submit_patch", True),
+    ("POST", S + r"/members/me/checks", "put_checks", True),
     ("GET", S + r"/members/me/task", "agent_task", True),
     ("GET", S + r"/members/me/checkpoint", "get_checkpoint", True),
     ("PUT", S + r"/members/me/checkpoint", "put_checkpoint", True),
@@ -4362,7 +4582,7 @@ ROUTES = [
     ("GET", S + r"/decisions", "decisions", True),
 ]
 ROUTES = [(m, re.compile("^" + p + "$"), n, sp) for m, p, n, sp in ROUTES]
-READ_ONLY_OK = {"state", "inbox", "get_checkpoint", "read", "events", "stream", "members", "get_member", "get_guardrails", "todos",
+READ_ONLY_OK = {"state", "inbox", "get_checkpoint", "get_github", "code_bundle", "read", "events", "stream", "members", "get_member", "get_guardrails", "todos",
                 "messages", "export", "delete_space", "remove_member", "teams", "debates", "get_debate", "decisions"}
 
 
@@ -4460,7 +4680,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
-    def read_body(self):
+    def read_body(self, limit=MAX_BODY):
         if self.headers.get("Transfer-Encoding"):
             self.close_connection = True
             raise ApiError(411, "send a Content-Length body, not chunked")
@@ -4472,9 +4692,9 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.close_connection = True
             raise ApiError(400, "bad Content-Length")
-        if n < 0 or n > MAX_BODY:
+        if n < 0 or n > limit:
             self.close_connection = True
-            raise ApiError(413, f"body larger than {MAX_BODY} bytes")
+            raise ApiError(413, f"body larger than {limit} bytes")
         raw = self.rfile.read(n)
         self.body_read = True
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -4532,7 +4752,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(401, "missing or invalid token (people: sign in again)")
             if not self.server.limiter.allow(acct["id"]):
                 raise ApiError(429, "too many requests; slow down")
-            body = self.read_body() if self.command in ("POST", "PATCH", "PUT", "DELETE") else {}
+            body = self.read_body(PATCH_BODY if name == "submit_patch" else MAX_BODY) \
+                if self.command in ("POST", "PATCH", "PUT", "DELETE") else {}
             q = parse_qs(url.query)
             me = None
             if scoped:
@@ -4542,6 +4763,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(409, "this space is archived (read-only); an admin can unarchive it")
             if name == "stream":
                 return self.stream_events(acct, me, q)
+            if name == "code_bundle":
+                return self.send_bundle(me, q)
             result = getattr(self, "api_" + name)(acct, me, body, q, **params)
             self.send_json(200, result)
         except ApiError as e:
@@ -4901,6 +5124,39 @@ class Handler(BaseHTTPRequestHandler):
         return {"text": prompt_text("scheduled-task.md", vals, AGENT_KINDS[kind][3]), "version": vals["<TASK_VERSION>"],
                 "token_placeholder": "<TOKEN>", "agent": kind, "limits_sha": limits_sha(vals)}
 
+    def api_get_github(self, acct, me, body, q):
+        return self.store.github_info(me)
+
+    def api_put_github(self, acct, me, body, q):
+        return self.store.set_github(me, body)
+
+    def api_delete_github(self, acct, me, body, q):
+        return self.store.drop_github(me)
+
+    def send_bundle(self, me, q):
+        """The code as a git bundle: `git clone file.bundle work` (and fetch an agent branch with ?branch=)."""
+        path, g = self.store.code_bundle(me, (q.get("branch") or [None])[0])
+        try:
+            size = os.path.getsize(path)
+            name = re.sub(r"[^A-Za-z0-9_.-]", "-", g["repo"].split("/")[1]) + ".bundle"
+            self.send_response(200)
+            for k, v in {"Content-Type": "application/octet-stream", "Content-Length": str(size), "Cache-Control": "no-store",
+                         "Content-Disposition": f'attachment; filename="{name}"', "X-Default-Branch": g["base"],
+                         **SECURITY_HEADERS}.items():
+                self.send_header(k, v)
+            self.end_headers()
+            if self.command != "HEAD":
+                with open(path, "rb") as f:
+                    shutil.copyfileobj(f, self.wfile)
+        finally:
+            os.unlink(path)
+
+    def api_submit_patch(self, acct, me, body, q, tid):
+        return self.store.submit_patch(me, int(tid), body)
+
+    def api_put_checks(self, acct, me, body, q):
+        return self.store.put_checks(me, body)
+
     def api_get_checkpoint(self, acct, me, body, q):
         return self.store.get_checkpoint(me)
 
@@ -4920,12 +5176,9 @@ class Handler(BaseHTTPRequestHandler):
                 "<AGENT_NAME>": v["agent"], "<MY_NAME>": v["owner"], "<AGENT_SLUG>": agent_slug(v["agent"], int(mid)),
                 "<KIND>": kind, "<TASK_VERSION>": task_version()}
         vals["<LIMITS_SHA>"] = limits_sha(vals)
-        vals["<REPOS>"] = ", ".join(f"`{r}`" for r in v["repos"]) or "none"
         label, startup_file, note, chain = AGENT_KINDS[kind]
         out = {"routine": prompt_text("scheduled-task.md", vals, chain), "startup": prompt_text(startup_file, vals, chain)}
-        if not v["repos"]:   # no repositories in the space's links: no step for them
-            out["startup"] = re.sub(r"<REPO_STEP>.*?</REPO_STEP>", "", out["startup"], flags=re.S)
-        out["startup"] = out["startup"].replace("<REPO_STEP>", "").replace("</REPO_STEP>", "")
+
         # One prompt to paste: the routine for the scheduled task rides inside the start-up prompt.
         out["startup"] = out["startup"].replace("<ROUTINE>", out["routine"].strip())
         out["token_placeholder"] = "<TOKEN>"

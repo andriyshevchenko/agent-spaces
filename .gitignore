@@ -17,3 +17,6 @@ __pycache__/
 .DS_Store
 .idea/
 .vscode/
+# the key that encrypts the spaces' GitHub tokens, and the servers' copies of repositories
+secret.key
+repos/

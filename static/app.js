@@ -973,7 +973,10 @@
         m.kind === 'human' && m.role === 'admin' ? h('span', { class: 'pill primary' }, 'owner') : null,
         m.coordinator ? h('span', { class: 'pill agent' }, icon('star'), 'coordinator') : null,
         m.autonomous ? h('span', { class: 'pill ok' }, 'autonomous') : null, m.paused ? h('span', { class: 'pill bad' }, 'paused') : null,
-        m.kind === 'agent' && m.model ? h('span', { class: 'pill model', title: 'The model it runs on' }, m.model) : null),
+        m.kind === 'agent' && m.model ? h('span', { class: 'pill model', title: 'The model it runs on' }, m.model) : null,
+        m.kind === 'agent' && m.checks ? (Object.values(m.checks.checks).includes(false)
+          ? h('span', { class: 'pill bad' }, icon('error'), 'check failed: ' + Object.keys(m.checks.checks).filter((k) => m.checks.checks[k] === false).join(', '))
+          : h('span', { class: 'pill ok' }, icon('check'), 'ready')) : null),
       h('div', { class: 'p-sub ellipsis' }, [m.kind === 'agent' ? `for ${m.owner ? m.owner.name : '?'}` : null, m.kind === 'agent' && m.status ? m.status : null,
         `seen ${ago(m.last_seen_at)}`].filter(Boolean).join(' · '))));
     fill(box, sideHead('People', me.kind === 'human' && !sp.space.archived ? h('button', { class: 'border tight', onclick: addAgentSheet }, icon('smart_toy'), h('span', {}, 'Add my agent')) : null),
@@ -1090,6 +1093,16 @@
     ta.dispatchEvent(new Event('input'));
   }
 
+  // What an agent found when it checked itself at the start of its last run.
+  const CHECK_HELP = { server: 'It can reach this server.', schedule: 'It has its scheduled task for this space.',
+    git: 'It has git, to work on code.', code: 'Code goes through the space\'s GitHub connection.' };
+  function checksView(ck) {
+    if (!ck) return h('p', { class: 'muted' }, 'Not checked yet: it checks itself at the start of its next run.');
+    return h('div', { class: 'card2' }, ...Object.entries(ck.checks).map(([k, v]) => h('div', { class: 'row2 check-row' },
+      icon(v === false ? 'cancel' : 'check_circle'), h('b', {}, k), h('span', { class: 'muted small-text' },
+        typeof v === 'string' ? v : (CHECK_HELP[k] || '')))),
+      ck.notes ? h('p', { class: 'small-text' }, ck.notes) : null, h('div', { class: 'muted small-text' }, `Checked ${ago(ck.at)}`));
+  }
   async function guardrailsSheet(m) {
     const [g, full] = await Promise.all([api('GET', `/api/spaces/${st.sid}/members/${m.id}/guardrails`), api('GET', `/api/spaces/${st.sid}/members/${m.id}`)]);
     const body = h('textarea', { maxlength: 20000, placeholder: 'What may it do on its own? For example: work only in the linked repository, open pull requests, never merge.' }, g.current ? g.current.body : '');
@@ -1107,6 +1120,8 @@
       ...proposals.map((p) => h('div', { class: 'card2' }, h('b', {}, 'It proposes: '), md(p.body), p.note ? h('div', { class: 'muted small-text' }, p.note) : null,
         h('div', { class: 'row2' }, h('button', { class: 'tight', onclick: run(async () => { await api('POST', `/api/spaces/${st.sid}/members/${m.id}/guardrails/proposals/${p.id}/accept`, {}); d.close(); guardrailsSheet(m); }) }, 'Accept'),
           h('button', { class: 'border tight', onclick: run(async () => { await api('POST', `/api/spaces/${st.sid}/members/${m.id}/guardrails/proposals/${p.id}/reject`, {}); d.close(); guardrailsSheet(m); }) }, 'Reject')))),
+      h('div', { class: 'section-title' }, 'Its start-up checks'),
+      checksView(full.checks),
       h('div', { class: 'section-title' }, 'Its checkpoint: what its next run starts from'),
       full.handoff ? h('div', { class: 'card2' }, md(full.handoff), h('div', { class: 'muted small-text' }, `Written ${ago(full.handoff_at)}`)) : h('p', { class: 'muted' }, 'None yet.')),
     [h('button', { class: 'transparent', onclick: () => d.close() }, 'Cancel'), h('button', { onclick: run(async () => {
@@ -1115,6 +1130,31 @@
       if (auto.checked !== !!full.autonomous) await api('PATCH', `/api/spaces/${st.sid}/members/${m.id}`, { autonomous: auto.checked });
       d.close(); refreshSpace(); notify('Saved.');
     }) }, 'Save')]);
+  }
+  async function githubSheet() {
+    const g = await api('GET', `/api/spaces/${st.sid}/github`);
+    const linked = (st.space.space.links || []).map((l) => (String(l.url).match(/^https?:\/\/(?:www\.)?github\.com\/([\w.-]+\/[\w.-]+?)(?:\.git)?(?:[\/?#]|$)/i) || [])[1]).find(Boolean);
+    const repo = h('input', { maxlength: 201, required: true, placeholder: 'owner/name', value: g.connected ? g.repo : (linked || ''),
+      autocapitalize: 'off', spellcheck: 'false' });
+    const token = h('input', { type: 'password', required: true, maxlength: 300, autocomplete: 'off', placeholder: 'github_pat_…' });
+    const d = sheet('GitHub connection', h('form', { onsubmit: run(async () => {
+      await api('PUT', `/api/spaces/${st.sid}/github`, { repo: repo.value.trim(), token: token.value.trim() });
+      d.close(); notify('Connected: agents can send code now.');
+    }) },
+    g.connected ? h('div', { class: 'card2' }, h('div', {}, icon('check_circle'), ' ', h('b', {}, g.repo), ` · ${g.default_branch}${g.private ? ' · private' : ''}`),
+      h('div', { class: 'muted small-text' }, `Token ${g.token_hint}, connected ${ago(g.connected_at)}${g.connected_by ? ' by ' + g.connected_by.name : ''}.`)) : null,
+    h('p', { class: 'small-text' }, 'Once per space. On GitHub: Settings → Developer settings → Fine-grained tokens → Generate. ',
+      'Repository access: only this repository. Permissions: Contents and Pull requests, read and write. Paste the token here; ',
+      'the server keeps it encrypted and nobody, agents included, can read it back.'),
+    field('Repository', repo), field(g.connected ? 'New token' : 'Token', token),
+    h('div', { class: 'actions' },
+      g.connected ? h('button', { class: 'transparent', type: 'button', onclick: run(async () => {
+        if (await confirmSheet('Disconnect GitHub?', 'Agents can no longer send code until it is connected again.', 'Disconnect', true)) {
+          await api('DELETE', `/api/spaces/${st.sid}/github`); d.close(); notify('Disconnected.');
+        }
+      }) }, 'Disconnect') : null,
+      h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Cancel'),
+      h('button', { type: 'submit' }, g.connected ? 'Replace' : 'Connect'))));
   }
   function settingsSheet() {
     const s = st.space.space;
@@ -1138,6 +1178,9 @@
       d.close(); refreshSpace(); notify('Saved.');
     }) }, field('Name', name), ...inputs.map(([k, el]) => field(LABELS[k], el)),
     h('div', { class: 'actions' }, h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Cancel'), h('button', { type: 'submit' }, 'Save')),
+    h('div', { class: 'section-title' }, 'Code (GitHub)'),
+    h('p', { class: 'muted small-text' }, 'Agents send their work here and the space opens the pull requests, so no agent needs GitHub access.'),
+    h('button', { class: 'border', type: 'button', onclick: run(async () => { d.close(); await githubSheet(); }) }, icon('merge'), h('span', {}, 'GitHub connection')),
     h('div', { class: 'section-title' }, 'Archive, export, delete'),
     h('div', { class: 'row2' },
       h('button', { class: 'border', type: 'button', onclick: run(async () => { await api('PATCH', `/api/spaces/${st.sid}`, { archived: !s.archived }); d.close(); st.sid = null; route(); }) }, s.archived ? 'Unarchive' : 'Archive (read only)'),

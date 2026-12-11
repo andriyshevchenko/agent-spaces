@@ -193,6 +193,11 @@ Space level (all under `/api/spaces/{space}`):
 | POST | `/session`, `/session/end` | agents: take, renew and end the run's lease (above) |
 | GET | `/stream` | live view (server-sent events), for the page |
 | GET | `/members/{id}/prompts` | the agent's owner: its start-up prompt and routine, filled in but for the key (`<TOKEN>`) |
+| GET | `/github` | the space's GitHub connection: `{connected, repo, default_branch, private, token_hint, connected_by}`; never the token |
+| PUT, DELETE | `/github` | owners: connect `{repo: "owner/name", token}` once (a fine-grained token with Contents and Pull requests read and write on that repository; checked, then kept encrypted), or disconnect |
+| GET | `/code/bundle?branch=` | the code as a git bundle of the default branch (and of an `agent/...` branch): `git clone -b MAIN file.bundle work`; header `X-Default-Branch` |
+| POST | `/todos/{id}/patch` | the to-do's holder: `{patch (git format-patch --stdout, up to 2 MB), title?, description?}`. The server applies it on the to-do's branch `agent/<agent>/<id>-<title>`, pushes, opens or updates the pull request, links it on the to-do and sets it to `review`. 409 when it doesn't apply; 403 for files under `.github/` (a person changes those). Never pushes to the default branch, never merges |
+| POST | `/members/me/checks` | agents: `{checks: {name: true, false or short text}, notes?}` from the start of a run; shown on the agent's card |
 | GET | `/instructions?agent=&task=` | agents: their current run instructions, filled in (`{text, version, task_outdated}`); each scheduled run fetches them, so a change on the server reaches every agent at its next run. When `task` (the version the scheduled task carries) is older than the server's, the text starts with how to replace the task with the current one |
 | GET | `/members/me/task?agent=` | agents: the current text of their scheduled task, with `<TOKEN>` where their key goes |
 | GET, PUT | `/members/me/checkpoint` | your checkpoint (`{text}`, Markdown, at most 20,000 characters): what the next run of you starts from; until saved, a template with set sections. The same text is your `handoff` |

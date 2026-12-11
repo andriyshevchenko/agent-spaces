@@ -1,0 +1,283 @@
+"""Code through the space: one GitHub connection per space; agents get the code as a bundle and send
+patches; the server pushes agent branches and opens pull requests. GitHub is faked: a local bare
+repository for git, and a small HTTP server for the API."""
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+import coderelay  # noqa: E402
+from test_spaces import Base, Client  # noqa: E402
+
+TOKEN = "github_pat_" + "t" * 30
+READ_ONLY = "github_pat_" + "r" * 30
+GIT_ENV = dict(os.environ, GIT_AUTHOR_NAME="Dev", GIT_AUTHOR_EMAIL="dev@example.com", GIT_COMMITTER_NAME="Dev",
+               GIT_COMMITTER_EMAIL="dev@example.com", GIT_CONFIG_NOSYSTEM="1")
+
+
+def run(args, cwd, **kw):
+    return subprocess.run(args, cwd=cwd, env=GIT_ENV, check=True, capture_output=True, text=True, **kw).stdout
+
+
+class FakeGitHub(BaseHTTPRequestHandler):
+    pulls = []
+
+    def log_message(self, *a):
+        pass
+
+    def reply(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def token(self):
+        return (self.headers.get("Authorization") or "").removeprefix("Bearer ")
+
+    def do_GET(self):
+        if self.token() not in (TOKEN, READ_ONLY):
+            return self.reply(401, {"message": "Bad credentials"})
+        if self.path == "/repos/acme/garden":
+            return self.reply(200, {"default_branch": "main", "private": True, "permissions": {"push": self.token() == TOKEN}})
+        if self.path.startswith("/repos/acme/garden/pulls"):
+            head = self.path.split("head=acme:")[-1] if "head=" in self.path else None
+            return self.reply(200, [p for p in self.pulls if p["head"] == head])
+        self.reply(404, {"message": "Not Found"})
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.token() != TOKEN:
+            return self.reply(401, {"message": "Bad credentials"})
+        n = len(self.pulls) + 1
+        pr = {"number": n, "html_url": f"https://github.com/acme/garden/pull/{n}", "head": body["head"],
+              "base": body["base"], "title": body["title"], "body": body["body"]}
+        self.pulls.append(pr)
+        self.reply(201, pr)
+
+
+class CodeBase(Base):
+    def setUp(self):
+        super().setUp()
+        self.gh_root = tempfile.mkdtemp()
+        os.makedirs(os.path.join(self.gh_root, "acme"))
+        self.remote = os.path.join(self.gh_root, "acme", "garden.git")
+        run(["git", "init", "-q", "--bare", "-b", "main", self.remote], self.gh_root)
+        seed = tempfile.mkdtemp()
+        run(["git", "init", "-q", "-b", "main"], seed)
+        open(os.path.join(seed, "app.py"), "w").write("print('hello')\n")
+        os.makedirs(os.path.join(seed, ".github", "workflows"))
+        open(os.path.join(seed, ".github", "workflows", "ci.yml"), "w").write("on: push\n")
+        run(["git", "add", "-A"], seed)
+        run(["git", "commit", "-q", "-m", "start"], seed)
+        run(["git", "push", "-q", self.remote, "main"], seed)
+        shutil.rmtree(seed)
+        FakeGitHub.pulls = []
+        self.fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHub)
+        threading.Thread(target=self.fake.serve_forever, daemon=True).start()
+        self.saved = (coderelay.GITHUB_WEB, coderelay.GITHUB_API)
+        coderelay.GITHUB_WEB = "file://" + self.gh_root
+        coderelay.GITHUB_API = f"http://127.0.0.1:{self.fake.server_address[1]}"
+
+    def tearDown(self):
+        coderelay.GITHUB_WEB, coderelay.GITHUB_API = self.saved
+        self.fake.shutdown()
+        shutil.rmtree(self.gh_root, ignore_errors=True)
+        super().tearDown()
+
+    def connect(self):
+        return self.alice.ok("PUT", self.S + "/github", {"repo": "acme/garden", "token": TOKEN})
+
+    def work_copy(self, client, branch=None):
+        st, data, hd = client.call("GET", self.S + "/code/bundle" + (f"?branch={branch}" if branch else ""))
+        self.assertEqual(st, 200, data)
+        d = tempfile.mkdtemp()
+        b = os.path.join(d, "code.bundle")
+        open(b, "wb").write(data)
+        run(["git", "clone", "-q", "-b", hd["X-Default-Branch"], b, "work"], d)
+        if branch:
+            run(["git", "fetch", "-q", b, f"{branch}:{branch}"], os.path.join(d, "work"))
+            run(["git", "checkout", "-q", branch], os.path.join(d, "work"))
+        return os.path.join(d, "work")
+
+    def change(self, work, path, text, msg):
+        os.makedirs(os.path.dirname(os.path.join(work, path)) or work, exist_ok=True)
+        open(os.path.join(work, path), "w").write(text)
+        run(["git", "add", "-A"], work)
+        run(["git", "commit", "-q", "-m", msg], work)
+
+    def patch_since(self, work, base):
+        return run(["git", "format-patch", "--stdout", base], work)
+
+
+class TestConnect(CodeBase):
+    def test_owners_connect_once_and_nobody_sees_the_token(self):
+        self.assertFalse(self.b1.ok("GET", self.S + "/github")["connected"])
+        self.assertEqual(self.bob.st("PUT", self.S + "/github", {"repo": "acme/garden", "token": TOKEN}), 403)   # planner
+        st, err, _ = self.alice.call("PUT", self.S + "/github", {"repo": "acme/garden", "token": READ_ONLY})
+        self.assertEqual(st, 400); self.assertIn("not push", err["error"])
+        self.assertEqual(self.alice.call("PUT", self.S + "/github", {"repo": "acme/garden", "token": "x" * 40})[0], 400)
+        self.assertEqual(self.alice.st("PUT", self.S + "/github", {"repo": "../etc", "token": TOKEN}), 400)
+        info = self.connect()
+        self.assertEqual((info["repo"], info["default_branch"], info["token_hint"]), ("acme/garden", "main", "…tttt"))
+        seen = json.dumps(self.b1.ok("GET", self.S + "/github"))
+        self.assertNotIn(TOKEN, seen)
+        c = sqlite3.connect(self.db)
+        stored = c.execute("SELECT token_enc FROM space_github").fetchone()[0]
+        self.assertNotIn(TOKEN, stored)
+        self.assertNotIn(TOKEN, json.dumps(c.execute("SELECT * FROM audit").fetchall()))
+        c.close()
+        self.assertEqual(self.b1.st("DELETE", self.S + "/github"), 403)
+        self.assertFalse(self.alice.ok("DELETE", self.S + "/github")["connected"])
+
+
+class TestPatches(CodeBase):
+    def test_an_agent_gets_the_code_and_its_patch_becomes_a_pull_request(self):
+        self.assertEqual(self.b1.st("GET", self.S + "/code/bundle"), 409)                 # not connected yet
+        self.connect()
+        tid = self.alice.ok("POST", self.S + "/todos", {"title": "Add watering"})["id"]
+        self.b1.ok("POST", self.S + f"/todos/{tid}/claim")
+        work = self.work_copy(self.b1)
+        base = run(["git", "rev-parse", "HEAD"], work).strip()
+        self.change(work, "water.py", "def water(): pass\n", "Add watering")
+        r = self.b1.ok("POST", self.S + f"/todos/{tid}/patch", {"patch": self.patch_since(work, base),
+                                                                    "description": "Waters the beds."})
+        branch = f"agent/bobs-claude/{tid}-add-watering"
+        self.assertEqual((r["branch"], r["commits"], r["files"]), (branch, 1, ["water.py"]))
+        self.assertEqual(r["pr"]["url"], "https://github.com/acme/garden/pull/1")
+        self.assertIn("water.py", run(["git", "show", "--stat", branch], self.remote))       # pushed
+        self.assertEqual(run(["git", "rev-parse", "main"], self.remote).strip(), base)       # main untouched
+        pr = FakeGitHub.pulls[0]
+        self.assertEqual((pr["head"], pr["base"]), (branch, "main"))
+        self.assertIn("Waters the beds.", pr["body"]); self.assertIn("Bob's Claude", pr["body"])
+        todo = r["todo"]
+        self.assertEqual((todo["status"], todo["link"]), ("review", pr["html_url"]))
+        # more work on the same branch: the same pull request
+        work2 = self.work_copy(self.b1, branch)
+        tip = run(["git", "rev-parse", "HEAD"], work2).strip()
+        self.change(work2, "water.py", "def water():\n    return 'ok'\n", "Water for real")
+        r2 = self.b1.ok("POST", self.S + f"/todos/{tid}/patch", {"patch": self.patch_since(work2, tip)})
+        self.assertEqual((r2["pr"]["number"], r2["commits"], len(FakeGitHub.pulls)), (1, 1, 1))
+        self.assertIn("return 'ok'", run(["git", "show", f"{branch}:water.py"], self.remote))
+
+    def test_what_the_server_refuses(self):
+        self.connect()
+        tid = self.alice.ok("POST", self.S + "/todos", {"title": "Fix it"})["id"]
+        work = self.work_copy(self.b1)
+        base = run(["git", "rev-parse", "HEAD"], work).strip()
+        self.change(work, "app.py", "print('hi')\n", "Change")
+        patch = self.patch_since(work, base)
+        self.assertEqual(self.b1.st("POST", self.S + f"/todos/{tid}/patch", {"patch": patch}), 403)   # not claimed
+        self.b1.ok("POST", self.S + f"/todos/{tid}/claim")
+        self.assertEqual(self.a1.st("POST", self.S + f"/todos/{tid}/patch", {"patch": patch}), 403)   # someone else's
+        self.assertEqual(self.b1.st("POST", self.S + f"/todos/{tid}/patch", {"patch": "diff --git a b"}), 400)
+        self.assertEqual(self.b1.st("POST", self.S + f"/todos/{tid}/patch", {"patch": patch, "x": 1}), 400)
+        # workflows run with the repository's secrets: a person changes them
+        ci = self.work_copy(self.b1)
+        cbase = run(["git", "rev-parse", "HEAD"], ci).strip()
+        self.change(ci, ".github/workflows/ci.yml", "on: [push, pull_request]\n", "CI")
+        st, err, _ = self.b1.call("POST", self.S + f"/todos/{tid}/patch", {"patch": self.patch_since(ci, cbase)})
+        self.assertEqual(st, 403); self.assertIn(".github/workflows/ci.yml", err["error"])
+        self.assertNotIn("agent/", run(["git", "branch", "--list"], self.remote))           # nothing was pushed
+        # a patch made on other code doesn't apply
+        other = self.work_copy(self.b1)
+        self.change(other, "app.py", "print('one')\n", "One")
+        obase = run(["git", "rev-parse", "HEAD"], other).strip()
+        self.change(other, "app.py", "print('two')\n", "Two")
+        st, err, _ = self.b1.call("POST", self.S + f"/todos/{tid}/patch", {"patch": self.patch_since(other, obase)})
+        self.assertEqual(st, 409); self.assertIn("doesn't apply", err["error"])
+        self.assertEqual(self.b1.ok("POST", self.S + f"/todos/{tid}/patch", {"patch": patch})["commits"], 1)
+
+    def test_workflow_files_stay_with_people_however_they_are_named(self):
+        self.connect()
+        tid = self.alice.ok("POST", self.S + "/todos", {"title": "Sneaky"})["id"]
+        self.b1.ok("POST", self.S + f"/todos/{tid}/claim")
+        for path, how in ((".github/workflows/é.yml", "add"), (".github", "file"), ("ci.yml", "move")):
+            work = self.work_copy(self.b1)
+            base = run(["git", "rev-parse", "HEAD"], work).strip()
+            if how == "move":
+                run(["git", "mv", ".github/workflows/ci.yml", "ci.yml"], work)
+                run(["git", "commit", "-q", "-m", "move"], work)
+            elif how == "file":
+                run(["git", "rm", "-q", "-r", ".github"], work)
+                self.change(work, ".github", "x\n", "file")
+            else:
+                self.change(work, path, "on: push\n", "add")
+            st, err, _ = self.b1.call("POST", self.S + f"/todos/{tid}/patch", {"patch": self.patch_since(work, base)})
+            self.assertEqual(st, 403, (how, err))
+        self.assertNotIn("agent/", run(["git", "branch", "--list"], self.remote))
+
+    def test_sending_again_is_safe_and_commits_are_the_agents(self):
+        self.connect()
+        tid = self.alice.ok("POST", self.S + "/todos", {"title": "Twice"})["id"]
+        self.b1.ok("POST", self.S + f"/todos/{tid}/claim")
+        work = self.work_copy(self.b1)
+        base = run(["git", "rev-parse", "HEAD"], work).strip()
+        self.change(work, "x.py", "x = 1\n", "Add x")
+        import base64
+        patch = self.patch_since(work, base)
+        r1 = self.b1.ok("POST", self.S + f"/todos/{tid}/patch", {"patch_b64": base64.b64encode(patch.encode()).decode()})
+        r2 = self.b1.ok("POST", self.S + f"/todos/{tid}/patch", {"patch": patch})       # the reply was lost: again
+        self.assertEqual((r1["commits"], r2["commits"], r2["pr"]["number"], len(FakeGitHub.pulls)), (1, 0, 1, 1))
+        self.assertEqual(r2["todo"]["link"], r1["pr"]["url"])
+        log = run(["git", "log", "-1", "--format=%an|%B", r1["branch"]], self.remote)
+        self.assertTrue(log.startswith("Bob's Claude|Add x"), log)                    # not "Dev": the agent
+        self.assertIn("Sent through Agent Spaces by Bob's Claude, working for Bob", log)
+        self.assertEqual(self.b1.st("POST", self.S + f"/todos/{tid}/patch", {"patch": patch, "patch_b64": "eA=="}), 400)
+        self.assertEqual(self.b1.st("POST", self.S + f"/todos/{tid}/patch", {"patch_b64": "!!"}), 400)
+
+    def test_big_additions_are_refused_and_the_token_key_is_not_in_the_database(self):
+        self.connect()
+        tid = self.alice.ok("POST", self.S + "/todos", {"title": "Big"})["id"]
+        self.b1.ok("POST", self.S + f"/todos/{tid}/claim")
+        work = self.work_copy(self.b1)
+        base = run(["git", "rev-parse", "HEAD"], work).strip()
+        self.change(work, "big.txt", "y" * 300000, "Big")
+        saved, coderelay.MAX_NEW = coderelay.MAX_NEW, 100000
+        try:
+            self.assertEqual(self.b1.st("POST", self.S + f"/todos/{tid}/patch", {"patch": self.patch_since(work, base)}), 413)
+        finally:
+            coderelay.MAX_NEW = saved
+        key = os.path.join(os.path.dirname(self.db), "secret.key")
+        self.assertEqual(oct(os.stat(key).st_mode & 0o777), "0o600")
+        raw = open(self.db, "rb").read()
+        self.assertNotIn(open(key, "rb").read().strip(), raw)
+
+    def test_deleting_the_space_drops_the_connection_and_the_copy(self):
+        self.connect()
+        self.assertEqual(self.b1.call("GET", self.S + "/code/bundle")[0], 200)
+        copy = os.path.join(self.store.repos_root(), "garden-project.git")
+        self.assertTrue(os.path.isdir(copy))
+        self.alice.ok("DELETE", self.S, {"confirm": self.sid})
+        self.assertFalse(os.path.isdir(copy))
+        c = sqlite3.connect(self.db)
+        self.assertEqual(c.execute("SELECT COUNT(*) FROM space_github").fetchone()[0], 0)
+        c.close()
+
+
+class TestChecks(Base):
+    def test_an_agent_reports_its_checks_and_its_owner_sees_them(self):
+        r = self.b1.ok("POST", self.S + "/members/me/checks", {"checks": {"server": True, "schedule": True, "git": False},
+                                                                "notes": "no git here"})
+        self.assertFalse(r["ok"])
+        m = self.bob.ok("GET", self.S + f"/members/{self.m_b1['id']}")
+        self.assertEqual(m["checks"]["checks"], {"server": True, "schedule": True, "git": False})
+        self.assertEqual(m["checks"]["notes"], "no git here")
+        self.assertEqual(self.bob.st("POST", self.S + "/members/me/checks", {"checks": {"x": True}}), 400)   # people don't
+        self.assertEqual(self.b1.st("POST", self.S + "/members/me/checks", {"checks": {"Bad Name": True}}), 400)
+        self.assertEqual(self.b1.st("POST", self.S + "/members/me/checks", {"checks": {"x": {"y": 1}}}), 400)
+        self.assertEqual(self.b1.st("POST", self.S + "/members/me/checks", {"checks": {}}), 400)
+
+
+if __name__ == "__main__":
+    unittest.main()

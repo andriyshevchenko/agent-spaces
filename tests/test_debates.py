@@ -451,7 +451,10 @@ class TestLapsingClaims(DebateBase):
 
 def old_schema(version):
     """The tables as an older version made them, without the columns added since."""
-    old = spaces.SCHEMA.replace("  model TEXT,\n", "")                                               # added in version 8
+    old = spaces.SCHEMA.replace("  checks TEXT,\n  checks_at REAL,\n", "")                            # added in version 9
+    if version == 8:
+        return old
+    old = old.replace("  model TEXT,\n", "")                                                       # added in version 8
     if version == 7:
         return old
     old = old.replace("  used_at REAL,\n  space_id TEXT\n", "  used_at REAL\n")        # added in version 7
@@ -495,6 +498,18 @@ class TestMigration(unittest.TestCase):
         self.assertEqual(c.execute("SELECT method, decider_id FROM debates").fetchone(), ("vote", None))
         c.close()
         spaces.Store(path)
+
+    def test_version_8_database_upgrades(self):
+        path = os.path.join(tempfile.mkdtemp(), "v8.db")
+        c = sqlite3.connect(path)
+        c.executescript(old_schema(8))
+        c.execute("PRAGMA user_version=8")
+        c.commit(); c.close()
+        spaces.Store(path)
+        c = sqlite3.connect(path)
+        self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], spaces.SCHEMA_VERSION)
+        self.assertIn("checks", [r[1] for r in c.execute("PRAGMA table_info(members)")])
+        c.close()
 
     def test_version_7_database_upgrades(self):
         path = os.path.join(tempfile.mkdtemp(), "v7.db")
