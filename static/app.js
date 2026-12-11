@@ -444,6 +444,7 @@
       h('div', { class: 'space-main' },
         h('nav', { class: 'tabbar', id: 'tabbar' }),
         h('section', { class: 'pane chat' },
+          h('a', { class: 'goal-bar', id: 'goal-bar', href: `#/s/${st.sid}/goal` }),
           h('div', { class: 'stream', id: 'stream', onscroll: onStreamScroll }),
           h('button', { class: 'circle jump hidden', id: 'jump', title: 'Newest', 'aria-label': 'Jump to the newest', onclick: () => scrollToEnd(true) }, icon('arrow_downward')),
           h('div', { class: 'working', id: 'working' }),
@@ -453,7 +454,17 @@
     paintHeader(); paintStream(); paintWorking(); paintComposer(); paintTabs();
     document.title = sp.space.name + ' · Agent Spaces';
   }
+  // The current goal, pinned above the chat on a phone: one line, a tap away from the Goal tab.
+  function paintGoalBar() {
+    const bar = $('#goal-bar');
+    if (!bar) return;
+    const goal = st.space.space.goal || '';
+    const first = (goal.split('\n').map((l) => l.trim()).find(Boolean) || '').replace(/^#+\s*/, '');
+    fill(bar, icon('flag'), h('span', { class: 'gb-label' }, 'Goal'),
+      h('span', { class: 'gb-text' }, first ? plain(first) : (canSteer() ? 'No goal yet: tap to write one' : 'No goal yet')), icon('chevron_right'));
+  }
   function paintHeader() {
+    paintGoalBar();
     const sp = st.space;
     const co = sp.space.coordinator;
     const agentsOn = sp.members.filter((m) => m.kind === 'agent' && (working(m) || recentlySeen(m))).length;

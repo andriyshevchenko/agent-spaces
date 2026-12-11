@@ -71,6 +71,12 @@ class Base(unittest.TestCase):
         _, t = s.create_account("Helper", "agent", owner="Bob"); self.helper = Client(self.base, t)
         self.sid = self.alice.ok("POST", "/api/spaces", {"name": "Garden Project", "goal": "Plant it"})["id"]
         self.S = f"/api/spaces/{self.sid}"
+        # The tests below count messages from zero; the goal a new space posts is tested on its own.
+        import sqlite3
+        c = sqlite3.connect(self.db)
+        c.execute("DELETE FROM messages WHERE kind='goal'")
+        c.execute("DELETE FROM events WHERE type='message.posted'")
+        c.commit(); c.close()
         add = lambda name, role=None: self.alice.ok("POST", self.S + "/members", {"account": name, **({"role": role} if role else {})})["member"]
         self.m_bob = add("Bob", "planner"); self.m_guest = add("Guest", "member")
         self.m_a1 = add("Alice's Claude"); self.m_b1 = add("Bob's Claude"); self.m_helper = add("Helper")

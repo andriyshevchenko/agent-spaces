@@ -259,3 +259,9 @@ dialog.sheet .actions { display: flex; justify-content: flex-end; gap: .5rem; ma
 .composer .opts-hint:empty { display: none; }
 .pill i { font-size: .85rem; }
 .presets { margin: .25rem 0; } .presets .chip { margin: 0; height: 2rem; }
+.goal-bar { display: flex; align-items: center; gap: .5rem; padding: .55rem .9rem; background: var(--primary-container);
+  color: var(--on-primary-container); font-size: .85rem; min-height: 2.5rem; }
+.goal-bar .gb-label { font-weight: 700; }
+.goal-bar .gb-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.goal-bar i { font-size: 1.1rem; }
+@media (min-width: 1000px) { .goal-bar { display: none; } }

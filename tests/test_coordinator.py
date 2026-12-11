@@ -52,6 +52,13 @@ class TestGoalInChat(Base):
         self.alice.ok("PATCH", self.S, {"name": "Garden 2"})
         self.assertEqual(len(self.b1.ok("GET", self.S + "/messages?kind=goal")["messages"]), 1)
 
+    def test_a_new_space_starts_with_its_goal_in_the_chat(self):
+        sid = self.alice.ok("POST", "/api/spaces", {"name": "Fresh", "goal": "# Do the thing"})["id"]
+        msgs = self.alice.ok("GET", f"/api/spaces/{sid}/messages?kind=goal")["messages"]
+        self.assertEqual([(m["body"], m["author"]["name"]) for m in msgs], [("# Do the thing", "Alice")])
+        sid2 = self.alice.ok("POST", "/api/spaces", {"name": "No goal"})["id"]
+        self.assertEqual(self.alice.ok("GET", f"/api/spaces/{sid2}/messages?kind=goal")["messages"], [])
+
     def test_long_goal_is_shortened_in_chat_and_empty_goal_says_so(self):
         self.alice.ok("PATCH", self.S, {"goal": "x" * 15000})
         body = self.alice.ok("GET", self.S + "/messages?kind=goal")["messages"][-1]["body"]

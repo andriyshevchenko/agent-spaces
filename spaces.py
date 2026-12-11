@@ -1516,7 +1516,9 @@ class Store:
             self.audit(c, by_account, "space.created", space_id=space_id, mode=mode)
             if admin_account is not None:
                 a = c.execute("SELECT * FROM accounts WHERE id=?", (admin_account,)).fetchone()
-                self._insert_member(c, space_id, a, "admin", None, None)
+                m = self._insert_member(c, space_id, a, "admin", None, None)
+                if goal.strip():   # a space starts with its goal in the chat, like any later change
+                    self._post_goal(c, space_id, m["id"], goal)
             return space_id
         return self.write(fn)
 
