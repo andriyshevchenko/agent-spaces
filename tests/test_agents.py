@@ -101,6 +101,23 @@ class TestSessions(Base):
         self.assertEqual(self.bob.st("POST", self.S + "/session", {}), 400)             # people don't need it
 
 
+class TestModel(Base):
+    def test_an_agent_says_which_model_it_runs_on(self):
+        self.assertIsNone(self.b1.ok("GET", self.S + "/members/me")["model"])
+        self.b1.ok("POST", self.S + "/heartbeat", {"status": "on it", "model": "claude-opus-5-5"})
+        me = [m for m in self.bob.ok("GET", self.S + "/members")["members"] if m["id"] == self.m_b1["id"]][0]
+        self.assertEqual(me["model"], "claude-opus-5-5")
+        self.b1.ok("POST", self.S + "/messages", {"body": "hello"})
+        msgs = self.bob.ok("GET", self.S + "/messages")["messages"]
+        self.assertEqual([m for m in msgs if m["body"] == "hello"][0]["author"]["model"], "claude-opus-5-5")
+        self.b1.ok("POST", self.S + "/heartbeat", {"status": "on it"})                  # stays when not sent
+        self.assertEqual(self.b1.ok("GET", self.S + "/members/me")["model"], "claude-opus-5-5")
+        self.assertEqual(self.bob.st("POST", self.S + "/heartbeat", {"model": "human-1"}), 400)
+        self.assertIn(self.b1.st("POST", self.S + "/heartbeat", {"model": "x" * 61}), (400, 413))
+        self.assertEqual(self.b1.st("POST", self.S + "/heartbeat", {"model": "a\nb"}), 400)
+        self.assertIn("model", self.alice.ok("GET", "/api/admin/debug?space=" + self.sid)["members"][1])
+
+
 class TestPromptsAndHelper(Base):
     def test_owner_gets_filled_prompts(self):
         p = self.bob.ok("GET", self.S + f"/members/{self.m_b1['id']}/prompts")

@@ -35,7 +35,7 @@ import passkeys  # noqa: E402  (next to this file)
 VERSION = "5.1.0"
 AGENT_MIN_ROUND = 30          # minutes: each round of a debate an agent opens
 MAX_VOTE_CHANGES = 10         # per voter per debate
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 MODES = ("council", "hierarchy")   # how a space decides; fixed when the space is created
 MAX_CHAIN = 400               # steps followed up a chain of command
 
@@ -190,6 +190,7 @@ CREATE TABLE IF NOT EXISTS members(
   team_id INTEGER,
   session_id TEXT,
   session_until REAL,
+  model TEXT,
   UNIQUE(space_id, account_id)
 );
 CREATE TABLE IF NOT EXISTS todos(
@@ -433,6 +434,10 @@ MIGRATE_TO_6_CREDENTIALS = (
     "ALTER TABLE credentials ADD COLUMN family TEXT",
     "ALTER TABLE credentials ADD COLUMN used_at REAL",
 )
+# Version 8: an agent says which model it runs on.
+MIGRATE_TO_8_MEMBERS = (
+    "ALTER TABLE members ADD COLUMN model TEXT",
+)
 # Version 7: an agent's key belongs to one space, so a new key there leaves its other spaces working.
 MIGRATE_TO_7_CREDENTIALS = (
     "ALTER TABLE credentials ADD COLUMN space_id TEXT",
@@ -619,11 +624,12 @@ class Store:
         try:
             c.execute("PRAGMA journal_mode=WAL")
             v = c.execute("PRAGMA user_version").fetchone()[0]
-            if v in (2, 3, 4, 5, 6):   # 2 gains teams and debates; 2-3 the hierarchy mode; 2-4 leases; 2-5 token refresh; all keys per space
+            if v in (2, 3, 4, 5, 6, 7):   # 2 gains teams and debates; 2-3 the hierarchy mode; 2-4 leases; 2-5 token refresh; 2-6 keys per space; all models
                 c.execute("BEGIN IMMEDIATE")
                 for sql in (MIGRATE_2_TO_3 if v == 2 else ()) + (MIGRATE_TO_4_SPACES if v < 4 else ()) + \
                         (MIGRATE_3_TO_4_DEBATES if v == 3 else ()) + (MIGRATE_TO_5_MEMBERS if v < 5 else ()) + \
-                        (MIGRATE_TO_6_CREDENTIALS if v < 6 else ()) + MIGRATE_TO_7_CREDENTIALS:
+                        (MIGRATE_TO_6_CREDENTIALS if v < 6 else ()) + \
+                        (MIGRATE_TO_7_CREDENTIALS if v < 7 else ()) + MIGRATE_TO_8_MEMBERS:
                     c.execute(sql)
                 # claim_ttl_hours became claim_ttl_minutes; keep each space's choice (0 stays "never")
                 for sp_id, raw in c.execute("SELECT id, settings FROM spaces").fetchall():
@@ -1423,13 +1429,14 @@ class Store:
     def brief(c, member_id):
         if member_id is None:
             return None
-        m = c.execute("SELECT m.id, m.name, m.kind, m.account_id, o.name AS owner FROM members m "
+        m = c.execute("SELECT m.id, m.name, m.kind, m.account_id, m.model, o.name AS owner FROM members m "
                       "LEFT JOIN members o ON o.id=m.owner_id WHERE m.id=?", (member_id,)).fetchone()
         if m is None:
             return None
         out = {"id": m["id"], "account_id": m["account_id"], "name": m["name"], "kind": m["kind"]}
         if m["kind"] == "agent":
             out["owner"] = m["owner"]
+            out["model"] = m["model"]
         return out
 
     @staticmethod
@@ -1474,6 +1481,7 @@ class Store:
                 b = cls.brief(c, cls.boss_id(c, r))
                 out["boss"] = {"id": b["id"], "name": b["name"]} if b else None   # None: answers to people
             out["autonomous"] = bool(r["autonomous"])
+            out["model"] = r["model"]
             g = c.execute("SELECT MAX(version) FROM guardrails WHERE member_id=?", (r["id"],)).fetchone()[0]
             out["guardrails_version"] = g or 0
             dis = c.execute("SELECT disabled FROM accounts WHERE id=?", (r["account_id"],)).fetchone()
@@ -2804,6 +2812,15 @@ class Store:
 
     def heartbeat(self, me, body):
         status = check_text(body.get("status"), "status", MAX_STATUS) if "status" in body else me["status_text"]
+        model = me["model"]
+        # the model an agent runs on now, as it names it ("claude-opus-5-5", "gpt-5.6-sol"); the page shows
+        # the current one next to the agent's name, on its older messages too
+        if "model" in body:
+            if me["kind"] != "agent":
+                raise ApiError(400, "only agents say which model they run on")
+            model = check_text(body.get("model"), "model", 60).strip() or None
+            if model and re.search(r"[\x00-\x1f\x7f]", model):
+                raise ApiError(400, "'model' is one line of plain text")
         active_until = me["active_until"]
         if "active_minutes" in body:
             mins = body["active_minutes"]
@@ -2813,10 +2830,10 @@ class Store:
         sid = me["space_id"]
 
         def fn(c):
-            c.execute("UPDATE members SET status_text=?, active_until=?, last_seen_at=? WHERE id=?",
-                      (status, active_until, now(), me["id"]))
+            c.execute("UPDATE members SET status_text=?, active_until=?, last_seen_at=?, model=? WHERE id=?",
+                      (status, active_until, now(), model, me["id"]))
             out = self.member_out(c, c.execute("SELECT * FROM members WHERE id=?", (me["id"],)).fetchone())
-            changed = status != me["status_text"] or (
+            changed = status != me["status_text"] or model != me["model"] or (
                 (active_until is None) != (me["active_until"] is None) or
                 (active_until is not None and abs(active_until - (me["active_until"] or 0)) > 60))
             if changed:
@@ -4003,7 +4020,7 @@ class Store:
             for m in c.execute("SELECT m.*, a.disabled AS acct_disabled, o.disabled AS owner_disabled FROM members m "
                                "JOIN accounts a ON a.id=m.account_id LEFT JOIN accounts o ON o.id=a.owner_account_id "
                                "WHERE m.space_id=? AND m.revoked=0 ORDER BY m.kind DESC, m.id", (space_id,)).fetchall():
-                row = {"id": m["id"], "name": m["name"], "kind": m["kind"], "role": role_out(m["role"]),
+                row = {"id": m["id"], "name": m["name"], "kind": m["kind"], "role": role_out(m["role"]), "model": m["model"],
                        "last_seen": ago_s(m["last_seen_at"]), "status": m["status_text"]}
                 if m["kind"] == "agent":
                     owner = self.brief(c, m["owner_id"])

@@ -268,3 +268,8 @@ dialog.sheet .actions { display: flex; justify-content: flex-end; gap: .5rem; ma
 .goal-bar .gb-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .goal-bar i { font-size: 1.1rem; }
 @media (min-width: 1000px) { .goal-bar { display: none; } }
+
+/* the model an agent runs on; long chat messages fold */
+.pill.model { font-family: ui-monospace, Menlo, monospace; font-size: .72rem; font-weight: 400; max-width: 14rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; }
+.md.folded { max-height: 15em; overflow: hidden; -webkit-mask-image: linear-gradient(#000 65%, transparent); mask-image: linear-gradient(#000 65%, transparent); }
+.show-more { height: auto; padding: .1rem .4rem; margin: 0; font-size: .85rem; }

@@ -443,6 +443,7 @@
       const ev = await api('GET', `/api/spaces/${st.sid}/events?tail=400&types=${EVENT_TYPES.join(',')}`);
       for (const e of ev.events) if (!since || e.at >= since) addEvent(e, true);
     } catch (e) { /* the chat still works without the activity lines */ }
+    st.items.sort(byTime);   // activity lines go between the messages, at their own times
     st.debates = (await api('GET', `/api/spaces/${st.sid}/debates?status=all`)).debates;
   }
   async function refreshSpace() {
@@ -615,6 +616,7 @@
       h('div', { class: 'main' },
         cont ? null : h('div', { class: 'who' }, h('span', { class: 'name ' + (m.author && m.author.kind === 'agent' ? 'agent' : '') }, m.author ? m.author.name : 'Someone'),
           m.author && m.author.kind === 'agent' && m.author.owner ? h('span', { class: 'muted small-text' }, `for ${m.author.owner}`) : null,
+          m.author && m.author.kind === 'agent' && m.author.model ? h('span', { class: 'pill model', title: 'The model it runs on' }, m.author.model) : null,
           m.kind === 'directive' ? h('span', { class: 'pill warn' }, icon('campaign'), 'instruction') : null,
           m.team ? h('span', { class: 'pill' }, m.team.name) : null,
           (m.to || []).length ? h('span', { class: 'pill' }, icon('lock'), 'private: ' + m.to.filter(Boolean).map((x) => x.name).join(', ')) : null,
@@ -622,10 +624,22 @@
           h('time', { title: when(m.created_at) }, hm(time))),
         m.reply_to ? h('div', { class: 'quote', onclick: () => jumpTo(m.reply_to) }, icon('reply'),
           h('span', { class: 'q' }, parent ? `${parent.m.author ? parent.m.author.name : ''}: ${plain(parent.m.body).slice(0, 120)}` : `reply to #${m.reply_to}`)) : null,
-        md(m.body, 'body'),
+        foldable(m),
         m.debate_id && m.reply_to ? h('div', { class: 'meta-line' }, h('a', { href: '#', onclick: (e) => { e.preventDefault(); openDebate(m.debate_id); } }, `in debate #${m.debate_id}`)) : null),
       sp.space.archived ? null : h('div', { class: 'tools' }, iconBtn('reply', 'Reply', () => setReply(m))));
     return el;
+  }
+  // A long message shows its start; a tap shows the rest. Chat stays readable, nothing is cut.
+  function foldable(m) {
+    const long = m.body.length > 700 || (m.body.match(/\n/g) || []).length > 12;
+    st.openMsgs = st.openMsgs || new Set();
+    if (!long || st.openMsgs.has(m.id)) return md(m.body, 'body');
+    const body = md(m.body, 'body folded');
+    const more = h('button', { class: 'transparent small show-more', type: 'button', onclick: (e) => {
+      e.stopPropagation(); st.openMsgs.add(m.id); body.classList.remove('folded'); more.remove(); } }, icon('expand_more'), h('span', {}, 'Show more'));
+    // folded by length, kept folded only if it really is taller than the fold (a wide screen fits more)
+    requestAnimationFrame(() => { if (body.isConnected && body.scrollHeight <= body.clientHeight + 4) { body.classList.remove('folded'); more.remove(); } });
+    return [body, more];
   }
   // Markdown to one plain line, for quotes and previews
   const plain = (t) => String(t || '').replace(/```[\s\S]*?(```|$)/g, ' [code] ').replace(/`([^`]*)`/g, '$1').replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
@@ -958,7 +972,8 @@
       h('div', { class: 'grow' }, h('div', { class: 'p-name row2' }, m.name, m.id === me.id ? h('span', { class: 'muted small-text' }, '(you)') : null,
         m.kind === 'human' && m.role === 'admin' ? h('span', { class: 'pill primary' }, 'owner') : null,
         m.coordinator ? h('span', { class: 'pill agent' }, icon('star'), 'coordinator') : null,
-        m.autonomous ? h('span', { class: 'pill ok' }, 'autonomous') : null, m.paused ? h('span', { class: 'pill bad' }, 'paused') : null),
+        m.autonomous ? h('span', { class: 'pill ok' }, 'autonomous') : null, m.paused ? h('span', { class: 'pill bad' }, 'paused') : null,
+        m.kind === 'agent' && m.model ? h('span', { class: 'pill model', title: 'The model it runs on' }, m.model) : null),
       h('div', { class: 'p-sub ellipsis' }, [m.kind === 'agent' ? `for ${m.owner ? m.owner.name : '?'}` : null, m.kind === 'agent' && m.status ? m.status : null,
         `seen ${ago(m.last_seen_at)}`].filter(Boolean).join(' · '))));
     fill(box, sideHead('People', me.kind === 'human' && !sp.space.archived ? h('button', { class: 'border tight', onclick: addAgentSheet }, icon('smart_toy'), h('span', {}, 'Add my agent')) : null),
