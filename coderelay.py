@@ -112,7 +112,10 @@ def api(method, path, token, body=None, timeout=30):
                                           **({"Content-Type": "application/json"} if body is not None else {})})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, json.loads(r.read() or b"null")
+            try:
+                return r.status, json.loads(r.read() or b"null")
+            except ValueError:
+                raise RelayError(502, "GitHub answered something that isn't JSON")
     except urllib.error.HTTPError as e:
         try:
             return e.code, json.loads(e.read() or b"null")
@@ -290,7 +293,8 @@ def manifest(origin, host):
             # GitHub signs the installer in on the way back, so the server can check who installed what
             "request_oauth_on_install": True, "callback_urls": [origin + "/api/github/installed"],
             "hook_attributes": {"url": origin + "/api/github/hook", "active": False},
-            "default_permissions": {"contents": "write", "pull_requests": "write", "metadata": "read"},
+            "default_permissions": {"contents": "write", "pull_requests": "write", "metadata": "read",
+                                    "checks": "read", "statuses": "read"},
             "default_events": [], "description": "Opens pull requests for the agents of an Agent Spaces server."}
 
 
@@ -381,8 +385,8 @@ def installation_token(app_id, pem, inst_id, repo=None):
         tok = _inst_tokens.get(key)
         if tok and tok[1] - time.time() > 300:
             return tok[0]
-    body = {"repositories": [repo.split("/", 1)[1]], "permissions": {"contents": "write", "pull_requests": "write",
-                                                                     "metadata": "read"}} if repo else {}
+    # one repository only; the permissions are the installation's (asking for more than it has fails)
+    body = {"repositories": [repo.split("/", 1)[1]]} if repo else {}
     st, d = api("POST", f"/app/installations/{int(inst_id)}/access_tokens", "jwt:" + app_jwt(app_id, pem), body)
     if st != 201 or not isinstance(d, dict) or not d.get("token"):
         raise RelayError(502, f"GitHub gave no token for the installation ({st}); is the app still installed on "
@@ -405,3 +409,58 @@ def installation_repos(token):
             break
         page += 1
     return out
+
+
+# -- the workflow: pull request state, CI checks, reviews, merging --------------------------------
+def pr_state(repo, token, number):
+    """{"open", "merged", "mergeable"} of a pull request (mergeable may be None while GitHub works it out)."""
+    st, d = api("GET", f"/repos/{repo}/pulls/{int(number)}", token)
+    if st != 200 or not isinstance(d, dict):
+        raise RelayError(502, f"GitHub didn't show pull request {number} ({st})")
+    return {"open": d.get("state") == "open", "merged": bool(d.get("merged")), "mergeable": d.get("mergeable"),
+            "head": (d.get("head") or {}).get("sha")}
+
+
+def checks_state(repo, token, sha):
+    """The CI result for a commit: success, pending, failure, none (the repository runs no checks), or
+    unknown (GitHub wouldn't say: the token can't read checks)."""
+    if not re.fullmatch(r"[0-9a-f]{40,64}", sha or ""):
+        return "unknown"
+    states = []
+    st, d = api("GET", f"/repos/{repo}/commits/{sha}/check-runs?per_page=100", token)
+    if st != 200:
+        return "unknown"
+    if isinstance(d, dict):
+        for run in d.get("check_runs", []):
+            if run.get("status") != "completed":
+                states.append("pending")
+            elif run.get("conclusion") in ("success", "neutral", "skipped"):
+                states.append("success")
+            else:
+                states.append("failure")
+    st, d = api("GET", f"/repos/{repo}/commits/{sha}/status", token)
+    if st != 200:
+        return "unknown"
+    if isinstance(d, dict) and d.get("statuses"):
+        states.append({"success": "success", "pending": "pending"}.get(d.get("state"), "failure"))
+    if not states:
+        return "none"
+    return "failure" if "failure" in states else "pending" if "pending" in states else "success"
+
+
+def merge_pr(repo, token, number, sha, title):
+    """Squash-merge the pull request, if its branch is still at sha. Returns the merge commit."""
+    st, d = api("PUT", f"/repos/{repo}/pulls/{int(number)}/merge", token,
+                {"merge_method": "squash", "sha": sha, "commit_title": title[:240]})
+    if st != 200 or not isinstance(d, dict) or not d.get("merged"):
+        msg = (d or {}).get("message") if isinstance(d, dict) else None
+        raise RelayError(409, f"GitHub didn't merge it ({st}{': ' + msg if msg else ''})")
+    return d.get("sha")
+
+
+def pr_comment_review(repo, token, number, body):
+    """A review's text on the pull request too, so people reading GitHub see it (best effort)."""
+    try:
+        api("POST", f"/repos/{repo}/pulls/{int(number)}/reviews", token, {"event": "COMMENT", "body": body[:60000]})
+    except RelayError:
+        pass

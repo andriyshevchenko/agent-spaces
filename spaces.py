@@ -37,7 +37,7 @@ import coderelay  # noqa: E402
 VERSION = "5.1.0"
 AGENT_MIN_ROUND = 30          # minutes: each round of a debate an agent opens
 MAX_VOTE_CHANGES = 10         # per voter per debate
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 MODES = ("council", "hierarchy")   # how a space decides; fixed when the space is created
 MAX_CHAIN = 400               # steps followed up a chain of command
 
@@ -84,6 +84,7 @@ LEASE_DEFAULT_MINUTES = 20   # an agent's session lease; it renews while it work
 MAX_LEASE_MINUTES = 120
 
 MAX_BODY = 64 * 1024
+PIPELINE_EVERY = 60            # seconds between looks at the spaces' open pull requests
 PATCH_BODY = 3 * 1024 * 1024   # a patch sent through the space (coderelay.MAX_PATCH, JSON-encoded)
 MAX_MESSAGE = 8000
 MAX_TITLE = 300
@@ -110,6 +111,10 @@ DEFAULT_SETTINGS = {
     "coordinator_can_add_todos": 1,   # 1: the space coordinator keeps the to-do list (adds, removes, marks done)
     "coordinator_failover_minutes": 90,  # a coordinator silent this long hands over to the most active agent (0: never)
     "coordinator_does_work": 0,       # 0: the coordinator only organises: it can't take or be given to-dos
+    "reviews_required": 1,            # approvals a to-do's code needs, from members other than its author
+    "merge_by": 0,                    # who merges ready work: 0 people, 1 the coordinator (or people), 2 the space itself
+    "require_checks": 1,              # 1: the repository's CI checks must pass before a merge (when it has any)
+    "verify_after_merge": 1,          # 1: a merge makes a to-do to check the change on the live site
     "max_members": 300,
     "agents_open_debates": 1,         # 1: agents may open debates; 0: only people may
     "max_open_debates": 10,           # debates running at once in this space
@@ -243,7 +248,22 @@ CREATE TABLE IF NOT EXISTS todo_code(
   pr_number INTEGER,
   pr_url TEXT,
   commits INTEGER NOT NULL DEFAULT 0,
-  updated_at REAL NOT NULL
+  updated_at REAL NOT NULL,
+  head TEXT,
+  author_id INTEGER,
+  checks TEXT,
+  checks_at REAL,
+  merged_at REAL,
+  senders TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS todo_reviews(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  todo_id INTEGER NOT NULL,
+  reviewer_id INTEGER NOT NULL,
+  verdict TEXT NOT NULL CHECK(verdict IN ('approve','changes')),
+  body TEXT NOT NULL DEFAULT '',
+  head TEXT,
+  created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS todos(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -259,7 +279,10 @@ CREATE TABLE IF NOT EXISTS todos(
   created_by INTEGER REFERENCES members(id),
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL,
-  deleted INTEGER NOT NULL DEFAULT 0
+  deleted INTEGER NOT NULL DEFAULT 0,
+  depends_on TEXT NOT NULL DEFAULT '[]',
+  reviewer_id INTEGER,
+  verifies INTEGER
 );
 CREATE TABLE IF NOT EXISTS messages(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -486,6 +509,20 @@ MIGRATE_TO_6_CREDENTIALS = (
     "ALTER TABLE credentials ADD COLUMN family TEXT",
     "ALTER TABLE credentials ADD COLUMN used_at REAL",
 )
+# Version 11: the workflow: dependencies, reviews, merging, verifying after a merge.
+MIGRATE_TO_11 = (
+    "ALTER TABLE todos ADD COLUMN depends_on TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE todos ADD COLUMN reviewer_id INTEGER",
+    "ALTER TABLE todos ADD COLUMN verifies INTEGER",
+)
+MIGRATE_TO_11_CODE = (   # todo_code exists from version 9 on
+    "ALTER TABLE todo_code ADD COLUMN head TEXT",
+    "ALTER TABLE todo_code ADD COLUMN author_id INTEGER",
+    "ALTER TABLE todo_code ADD COLUMN checks TEXT",
+    "ALTER TABLE todo_code ADD COLUMN checks_at REAL",
+    "ALTER TABLE todo_code ADD COLUMN merged_at REAL",
+    "ALTER TABLE todo_code ADD COLUMN senders TEXT NOT NULL DEFAULT '[]'",
+)
 # Version 10: the server's GitHub App (installed per space, no tokens to copy).
 MIGRATE_TO_10 = (
     "ALTER TABLE space_github ADD COLUMN installation_id INTEGER",
@@ -670,6 +707,13 @@ def check_settings(value, current):
         lo = 1 if k == "max_members" else 0
         if not is_int(v) or not lo <= v <= 10000:
             raise ApiError(400, f"setting '{k}' must be an integer from {lo} to 10000")
+        if k == "merge_by" and v not in (0, 1, 2):
+            raise ApiError(400, "merge_by is 0 (people merge), 1 (the coordinator merges) or 2 (the space merges ready work)")
+        if k in ("require_checks", "verify_after_merge", "coordinator_does_work", "coordinator_can_add_todos",
+                 "agents_open_debates") and v not in (0, 1):
+            raise ApiError(400, f"setting '{k}' is 0 or 1")
+        if k == "reviews_required" and v > 5:
+            raise ApiError(400, "reviews_required is 0 to 5")
         if k == "coordinator_failover_minutes" and 0 < v < 10:
             raise ApiError(400, "coordinator_failover_minutes is 0 (never) or at least 10, so the role doesn't flip back and forth")
         out[k] = v
@@ -738,7 +782,7 @@ class Store:
         try:
             c.execute("PRAGMA journal_mode=WAL")
             v = c.execute("PRAGMA user_version").fetchone()[0]
-            if v in (2, 3, 4, 5, 6, 7, 8, 9):   # 2: teams, debates; 2-3 hierarchy; 2-4 leases; 2-5 refresh; 2-6 keys; 2-7 models; 2-8 checks
+            if v in (2, 3, 4, 5, 6, 7, 8, 9, 10):   # 2: teams, debates; ... 2-8 checks; 9 the app; all the workflow
                 c.execute("BEGIN IMMEDIATE")
                 for sql in (MIGRATE_2_TO_3 if v == 2 else ()) + (MIGRATE_TO_4_SPACES if v < 4 else ()) + \
                         (MIGRATE_3_TO_4_DEBATES if v == 3 else ()) + (MIGRATE_TO_5_MEMBERS if v < 5 else ()) + \
@@ -747,6 +791,8 @@ class Store:
                         (MIGRATE_TO_9_MEMBERS if v < 9 else ()):
                     c.execute(sql)
                 for sql in (MIGRATE_TO_10 if v == 9 else ()):   # space_github exists from version 9; before, it's made new
+                    c.execute(sql)
+                for sql in MIGRATE_TO_11 + (MIGRATE_TO_11_CODE if v >= 9 else ()):
                     c.execute(sql)
                 # claim_ttl_hours became claim_ttl_minutes; keep each space's choice (0 stays "never")
                 for sp_id, raw in c.execute("SELECT id, settings FROM spaces").fetchall():
@@ -1623,7 +1669,44 @@ class Store:
                 "priority": r["priority"], "claimed_by": cls.brief(c, r["claimed_by"]), "notes": r["notes"],
                 "link": r["link"], "position": r["position"], "created_by": cls.brief(c, r["created_by"]),
                 "created_at": iso(r["created_at"]), "updated_at": iso(r["updated_at"]),
-                "branch": (c.execute("SELECT branch FROM todo_code WHERE todo_id=?", (r["id"],)).fetchone() or [None])[0]}
+                "branch": (c.execute("SELECT branch FROM todo_code WHERE todo_id=?", (r["id"],)).fetchone() or [None])[0],
+                "depends_on": json.loads(r["depends_on"] or "[]"), "reviewer": cls.brief(c, r["reviewer_id"]),
+                "verifies": r["verifies"], "pipeline": cls.pipeline(c, r)}
+
+    @classmethod
+    def pipeline(cls, c, r):
+        """Where a to-do stands in the space's workflow: what it waits on, its reviews of the current
+        code, its CI checks, and whether it is ready to merge. None for a to-do with neither code nor
+        dependencies."""
+        deps = json.loads(r["depends_on"] or "[]")
+        code = c.execute("SELECT * FROM todo_code WHERE todo_id=?", (r["id"],)).fetchone()
+        if not deps and code is None:
+            return None
+        st = cls.settings(c, r["space_id"])
+        waiting = [d for d in deps if (c.execute("SELECT status FROM todos WHERE id=? AND deleted=0", (d,)).fetchone()
+                                       or {"status": "done"})["status"] != "done"]
+        out = {"waiting_on": waiting}
+        if code is None:
+            return out
+        latest = {}
+        for rv in c.execute("SELECT reviewer_id, verdict FROM todo_reviews WHERE todo_id=? AND head IS ? ORDER BY id",
+                            (r["id"], code["head"])).fetchall():
+            latest[rv["reviewer_id"]] = rv["verdict"]
+        approvals = sum(1 for v in latest.values() if v == "approve")
+        changes = any(v == "changes" for v in latest.values())
+        ck = json.loads(code["checks"]) if code["checks"] else {}
+        checks = ck.get("state") if code["head"] and ck.get("sha") == code["head"] else "unknown"
+        checks_ok = not st["require_checks"] or checks in ("success", "none")
+        merged = code["merged_at"] is not None
+        moved = bool(ck.get("gh_head")) and ck.get("gh_head") != code["head"]   # someone pushed to the branch directly
+        closed = ck.get("open") is False
+        out.update({"pr": code["pr_url"], "head": code["head"], "approvals": approvals, "needed": st["reviews_required"],
+                    "changes_requested": changes, "checks": checks, "merged": merged, "merge_by": st["merge_by"],
+                    "branch_moved": moved, "closed": closed, "checks_required": bool(st["require_checks"]),
+                    "ready": bool(not merged and code["pr_number"] and code["head"] and r["status"] == "review"
+                                  and not waiting and approvals >= st["reviews_required"] and not changes and checks_ok
+                                  and not moved and not closed)})
+        return out
 
     @classmethod
     def message_out(cls, c, r, viewer=None):
@@ -2355,6 +2438,7 @@ class Store:
                    "more_messages": len(new) >= limit,
                    "my_todos": my_todos, "todo_changes": changes, "more_todo_changes": more_changes,
                    "debates": debates, "recent_decisions": recent,
+                   **self._workflow_for(c, row),
                    "team": self.team_brief(c, row["team_id"]),
                    "open_todos": c.execute("SELECT COUNT(*) FROM todos WHERE space_id=? AND deleted=0 AND status='open' "
                                            "AND claimed_by IS NULL", (sid,)).fetchone()[0],
@@ -2421,7 +2505,7 @@ class Store:
         if t.startswith("todo."):
             holder = (d.get("claimed_by") or {}).get("id")
             return (holder == mid or (d.get("released_from") or {}).get("id") == mid
-                    or t == "todo.created" or coordinator)
+                    or (d.get("reviewer") or {}).get("id") == mid or t == "todo.created" or coordinator)
         if t in ("debate.opened", "debate.phase"):
             return me["kind"] == "agent"
         if t == "debate.closed":
@@ -2688,9 +2772,10 @@ class Store:
             coordinator = is_coordinator(c, me)
             keeper = coordinator and bool(self.settings(c, sid)["coordinator_can_add_todos"])   # keeps the list
             if planner or keeper:
-                allowed = {"title", "description", "status", "priority", "notes", "link", "position", "claimed_by"}
+                allowed = {"title", "description", "status", "priority", "notes", "link", "position", "claimed_by",
+                           "depends_on", "reviewer_id"}
             elif coordinator:
-                allowed = {"status", "priority", "notes", "link", "position", "claimed_by"}
+                allowed = {"status", "priority", "notes", "link", "position", "claimed_by", "depends_on", "reviewer_id"}
             else:
                 allowed = {"status", "notes", "link"}
             # In a hierarchy space an agent hands out and reprioritises the work of the agents below it.
@@ -2730,12 +2815,29 @@ class Store:
                     raise ApiError(403, "claim this to-do before you change it")
                 if r["status"] == "done" and not keeper:
                     raise ApiError(403, "this to-do is done; ask the space coordinator to reopen it")
+            if "depends_on" in body:
+                local_sets.append("depends_on=?"); local_vals.append(json.dumps(self._check_deps(c, sid, todo_id, body["depends_on"])))
+            if "reviewer_id" in body:
+                rv = body["reviewer_id"]
+                if rv is not None:
+                    m = c.execute("SELECT * FROM members WHERE id=? AND space_id=? AND revoked=0", (rv, sid)).fetchone() \
+                        if is_int(rv) else None
+                    if m is None:
+                        raise ApiError(400, "reviewer_id must be a member of this space, or null")
+                    code = c.execute("SELECT author_id FROM todo_code WHERE todo_id=?", (todo_id,)).fetchone()
+                    if rv == r["claimed_by"] or (code and code["author_id"] == rv):
+                        raise ApiError(409, "the reviewer is someone other than who did the work")
+                local_sets.append("reviewer_id=?"); local_vals.append(rv)
             if "claimed_by" in body:
                 cb = body["claimed_by"]
                 if cb is not None and cb != r["claimed_by"] and is_int(cb) and \
                         c.execute("SELECT coordinator_id FROM spaces WHERE id=?", (sid,)).fetchone()[0] == cb \
                         and not self.settings(c, sid)["coordinator_does_work"]:
                     raise ApiError(409, COORDINATOR_NO_WORK)
+                if cb is not None and r["verifies"] and is_int(cb):
+                    code = c.execute("SELECT author_id FROM todo_code WHERE todo_id=?", (r["verifies"],)).fetchone()
+                    if code and code["author_id"] == cb:
+                        raise ApiError(409, "someone other than its author checks a change on the live site")
                 if cb is not None:
                     m = c.execute("SELECT * FROM members WHERE id=? AND space_id=? AND revoked=0",
                                   (cb, sid)).fetchone() if is_int(cb) else None
@@ -2754,6 +2856,26 @@ class Store:
             self.event(c, sid, me["id"], etype, out)
             return out
         return self.write(fn)
+
+    def _check_deps(self, c, sid, todo_id, deps):
+        """A to-do waits on others of the same space; no loops."""
+        if not isinstance(deps, list) or len(deps) > 20 or not all(is_int(d) for d in deps):
+            raise ApiError(400, "depends_on is a list of to-do ids (at most 20)")
+        deps = sorted(set(deps))
+        for d in deps:
+            if d == todo_id or c.execute("SELECT 1 FROM todos WHERE id=? AND space_id=? AND deleted=0", (d, sid)).fetchone() is None:
+                raise ApiError(400, f"#{d} isn't another to-do of this space")
+        seen, stack = set(), list(deps)
+        while stack:
+            d = stack.pop()
+            if d == todo_id:
+                raise ApiError(409, "that would make the to-dos wait on each other in a loop")
+            if d in seen:
+                continue
+            seen.add(d)
+            row = c.execute("SELECT depends_on FROM todos WHERE id=?", (d,)).fetchone()
+            stack.extend(json.loads(row["depends_on"] or "[]") if row else [])
+        return deps
 
     def claim_todo(self, me, todo_id):
         sid = me["space_id"]
@@ -2776,6 +2898,10 @@ class Store:
             if me["kind"] == "agent" and r["claimed_by"] != me["id"] and is_coordinator(c, me) \
                     and not settings["coordinator_does_work"]:
                 raise ApiError(409, COORDINATOR_NO_WORK)
+            if r["verifies"]:
+                code = c.execute("SELECT author_id FROM todo_code WHERE todo_id=?", (r["verifies"],)).fetchone()
+                if code and code["author_id"] == me["id"]:
+                    raise ApiError(409, "someone other than its author checks a change on the live site")
             if r["claimed_by"] != me["id"] and me["kind"] == "agent":
                 limit = settings["max_claims_per_agent"]
                 held = c.execute("SELECT COUNT(*) FROM todos WHERE space_id=? AND claimed_by=? AND deleted=0 "
@@ -3210,6 +3336,8 @@ class Store:
             if t["status"] == "done":
                 raise ApiError(409, "this to-do is already done")
             code = c.execute("SELECT * FROM todo_code WHERE todo_id=?", (todo_id,)).fetchone()
+            if code is not None and code["merged_at"] is not None:
+                raise ApiError(409, "this to-do's code is merged; more work goes in a new to-do")
             owner = c.execute("SELECT name FROM members WHERE id=?", (me["owner_id"],)).fetchone()
             sp = c.execute("SELECT name FROM spaces WHERE id=?", (sid,)).fetchone()
             return dict(t), (dict(code) if code else None), (owner["name"] if owner else None), sp["name"]
@@ -3233,10 +3361,16 @@ class Store:
             raise ApiError(e.status, e.message)
 
         def fn(c):
-            c.execute("INSERT INTO todo_code(todo_id, branch, pr_number, pr_url, commits, updated_at) VALUES(?,?,?,?,?,?) "
-                      "ON CONFLICT(todo_id) DO UPDATE SET pr_number=excluded.pr_number, pr_url=excluded.pr_url, "
-                      "commits=todo_code.commits+excluded.commits, updated_at=excluded.updated_at",
-                      (todo_id, branch, pr["number"], pr["url"], pushed["commits"], now()))
+            if (c.execute("SELECT merged_at FROM todo_code WHERE todo_id=?", (todo_id,)).fetchone() or [None])[0] is not None:
+                raise ApiError(409, "this to-do's code was merged meanwhile; more work goes in a new to-do")
+            c.execute("INSERT INTO todo_code(todo_id, branch, pr_number, pr_url, commits, updated_at, head, author_id) "
+                      "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(todo_id) DO UPDATE SET pr_number=excluded.pr_number, "
+                      "pr_url=excluded.pr_url, commits=todo_code.commits+excluded.commits, updated_at=excluded.updated_at, "
+                      "head=excluded.head, author_id=COALESCE(todo_code.author_id, excluded.author_id), "
+                      "checks=CASE WHEN todo_code.head IS excluded.head THEN todo_code.checks END",
+                      (todo_id, branch, pr["number"], pr["url"], pushed["commits"], now(), pushed["head"], me["id"]))
+            senders = set(json.loads(c.execute("SELECT senders FROM todo_code WHERE todo_id=?", (todo_id,)).fetchone()[0] or "[]"))
+            c.execute("UPDATE todo_code SET senders=? WHERE todo_id=?", (json.dumps(sorted(senders | {me["id"]})), todo_id))
             c.execute("UPDATE todos SET link=?, status=CASE WHEN status='done' THEN status ELSE 'review' END, updated_at=? "
                       "WHERE id=?", (pr["url"], now(), todo_id))
             out = self.todo_out(c, c.execute("SELECT * FROM todos WHERE id=?", (todo_id,)).fetchone())
@@ -3244,6 +3378,195 @@ class Store:
             return out
         todo = self.write(fn)
         return {"todo": todo, "branch": branch, "pr": pr, "commits": pushed["commits"], "files": pushed["files"]}
+
+    # -- the workflow: reviews, merging, verifying ------------------------------------------------
+    def _workflow_for(self, c, me):
+        """What the workflow asks of this member now: code to review, work ready to merge."""
+        sid = me["space_id"]
+        st = self.settings(c, sid)
+        reviews, ready = [], []
+        for t in c.execute("SELECT t.*, k.author_id, k.head FROM todos t JOIN todo_code k ON k.todo_id=t.id WHERE t.space_id=? "
+                           "AND t.deleted=0 AND t.status='review' AND k.pr_number IS NOT NULL AND k.merged_at IS NULL "
+                           "ORDER BY t.position", (sid,)).fetchall():
+            p = self.pipeline(c, t)
+            mine = me["id"] in (t["claimed_by"], t["author_id"])
+            seen = c.execute("SELECT 1 FROM todo_reviews WHERE todo_id=? AND reviewer_id=? AND head IS ?",
+                             (t["id"], me["id"], t["head"])).fetchone()
+            if not mine and not seen and (t["reviewer_id"] == me["id"] or (t["reviewer_id"] is None and p["approvals"] < p["needed"])):
+                reviews.append({"id": t["id"], "title": t["title"], "pr": p["pr"], "assigned": t["reviewer_id"] == me["id"]})
+            if p["ready"]:
+                ready.append({"id": t["id"], "title": t["title"], "pr": p["pr"]})
+        may_merge = (me["kind"] == "human" and can_plan(me)) or (st["merge_by"] >= 1 and is_coordinator(c, me))
+        return {"reviews_for_me": reviews, "ready_to_merge": ready if may_merge and st["merge_by"] != 2 else [],
+                "workflow": {k: st[k] for k in ("reviews_required", "merge_by", "require_checks", "verify_after_merge",
+                                                 "coordinator_does_work")}}
+
+    def review_todo(self, me, todo_id, body):
+        """A review of a to-do's current code by someone who didn't write it: approve, or ask for changes
+        (the to-do goes back to its author). Counts only for the code it saw."""
+        verdict = body.get("verdict")
+        if verdict not in ("approve", "changes") or set(body) - {"verdict", "body", "head"}:
+            raise ApiError(400, "send {verdict: \"approve\" | \"changes\", body, head: the commit you reviewed}")
+        head = body.get("head")
+        if not (isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40,64}", head)):
+            raise ApiError(400, "send head: the commit you reviewed (git rev-parse HEAD in the code you got)")
+        text = check_text(body.get("body"), "body", MAX_TEXT, required=verdict == "changes")
+        sid = me["space_id"]
+
+        def fn(c):
+            t = self._get_todo(c, me, todo_id)
+            code = c.execute("SELECT * FROM todo_code WHERE todo_id=?", (todo_id,)).fetchone()
+            if code is None or not code["pr_number"]:
+                raise ApiError(409, "this to-do has no pull request to review")
+            if t["status"] != "review":
+                raise ApiError(409, "this to-do isn't waiting for review")
+            if me["id"] in (t["claimed_by"], code["author_id"]) or me["id"] in json.loads(code["senders"] or "[]"):
+                raise ApiError(409, "someone other than who did the work reviews it")
+            if not code["head"] or code["head"] != head:
+                raise ApiError(409, "the code changed since you got it: scode again, look at the new code, then review")
+            c.execute("INSERT INTO todo_reviews(todo_id, reviewer_id, verdict, body, head, created_at) VALUES(?,?,?,?,?,?)",
+                      (todo_id, me["id"], verdict, text, code["head"], now()))
+            if verdict == "changes":
+                c.execute("UPDATE todos SET status='in_progress', updated_at=? WHERE id=?", (now(), todo_id))
+            out = self.todo_out(c, c.execute("SELECT * FROM todos WHERE id=?", (todo_id,)).fetchone())
+            self.event(c, sid, me["id"], "todo.reviewed", dict(out, verdict=verdict, review=text[:500]))
+            return out, code["pr_number"]
+        out, number = self.write(fn)
+        try:
+            g = self._github(sid)
+            coderelay.pr_comment_review(g["repo"], g["token"], number,
+                                        f"**{'Approved' if verdict == 'approve' else 'Changes requested'}** by {me['name']} "
+                                        f"(Agent Spaces).\n\n{text}")
+        except ApiError:
+            pass
+        return out
+
+    def merge_todo(self, me, todo_id):
+        """Merge a ready to-do's pull request, when the space's workflow lets this member do it."""
+        sid = me["space_id"]
+
+        def who(c):
+            st = self.settings(c, sid)
+            person = me["kind"] == "human" and can_plan(me)
+            if not (person or (st["merge_by"] >= 1 and is_coordinator(c, me))):
+                raise ApiError(403, "in this space " + ("people merge" if st["merge_by"] == 0 else
+                                                        "the coordinator (or people) merges"))
+            self._get_todo(c, me, todo_id)   # in this space, or 404 before anything else
+        self.read(who)
+        return self._merge(sid, todo_id, me["id"], refresh=True)
+
+    def _merge(self, sid, todo_id, actor_id, refresh=False):
+        g = self._github(sid)
+        if refresh:
+            self._refresh_code(sid, todo_id, g, force=True)
+
+        def look(c):
+            t = c.execute("SELECT * FROM todos WHERE id=? AND space_id=? AND deleted=0", (todo_id, sid)).fetchone()
+            if t is None:
+                raise ApiError(404, "no such to-do")
+            p = self.pipeline(c, t)
+            if not p or not p.get("pr"):
+                raise ApiError(409, "this to-do has no pull request")
+            if not p["ready"]:
+                why = [w for w, bad in (("it waits on " + ", ".join(f"#{d}" for d in p["waiting_on"]), p["waiting_on"]),
+                                        ("its branch moved on GitHub (someone pushed to it directly)", p["branch_moved"]),
+                                        ("its pull request is closed", p["closed"]),
+                                        (f"it has {p['approvals']} of {p['needed']} approvals", p["approvals"] < p["needed"]),
+                                        ("changes were asked for", p["changes_requested"]),
+                                        (f"its checks are {p['checks']}" + (" (GitHub doesn't let the space read them: "
+                                         "give the GitHub App read access to Checks and Commit statuses)" if p["checks"] == "unknown" else ""),
+                                         p["checks_required"] and p["checks"] not in ("success", "none")),
+                                        ("it isn't in review", t["status"] != "review")) if bad]
+                raise ApiError(409, "not ready to merge: " + ("; ".join(why) or "see the to-do"))
+            code = c.execute("SELECT * FROM todo_code WHERE todo_id=?", (todo_id,)).fetchone()
+            return dict(t), dict(code)
+        t, code = self.read(look)
+        try:
+            coderelay.merge_pr(g["repo"], g["token"], code["pr_number"], code["head"], f"#{todo_id} {t['title']}")
+        except coderelay.RelayError as e:
+            raise ApiError(e.status, e.message)
+        return self._merged(sid, todo_id, actor_id)
+
+    def _merged(self, sid, todo_id, actor_id):
+        """The pull request is merged: the to-do is done, and someone else checks it on the live site."""
+        def fn(c):
+            code = c.execute("SELECT k.* FROM todo_code k JOIN todos t ON t.id=k.todo_id WHERE k.todo_id=? AND t.space_id=?",
+                             (todo_id, sid)).fetchone()
+            if code is None or code["merged_at"] is not None:
+                return None
+            c.execute("UPDATE todo_code SET merged_at=? WHERE todo_id=?", (now(), todo_id))
+            c.execute("UPDATE todos SET status='done', updated_at=? WHERE id=?", (now(), todo_id))
+            t = c.execute("SELECT * FROM todos WHERE id=?", (todo_id,)).fetchone()
+            out = self.todo_out(c, t)
+            self.event(c, sid, actor_id, "todo.updated", dict(out, merged=True))
+            if self.settings(c, sid)["verify_after_merge"] and not t["verifies"]:   # no check of a check
+                pos = c.execute("SELECT COALESCE(MAX(position),0)+1 FROM todos WHERE space_id=?", (sid,)).fetchone()[0]
+                vid = c.execute("INSERT INTO todos(space_id,title,description,priority,position,created_by,created_at,"
+                                "updated_at,verifies) VALUES(?,?,?,?,?,?,?,?,?)",
+                                (sid, f"Check #{todo_id} on the live site: {t['title']}"[:MAX_TITLE],
+                                 f"#{todo_id} was merged ({code['pr_url']}). Once it is live, try it as a user would, "
+                                 f"following what #{todo_id} set out to do, and run what end-to-end checks you can. "
+                                 "Put what you tried and saw in the notes. All well: set this to review. Broken: set it "
+                                 "to blocked and say what broke in the chat. Its author doesn't take this one.",
+                                 t["priority"], pos, None, now(), now(), todo_id)).lastrowid
+                self.event(c, sid, None, "todo.created", self.todo_out(c, c.execute("SELECT * FROM todos WHERE id=?", (vid,)).fetchone()))
+            return out
+        return self.write(fn)
+
+    def _refresh_code(self, sid, todo_id, g, force=False):
+        """Ask GitHub how a to-do's pull request stands: merged elsewhere, closed, its branch moved by a
+        direct push, and its CI checks. Settled answers are asked again only every few minutes."""
+        code = self.read(lambda c: c.execute("SELECT k.* FROM todo_code k JOIN todos t ON t.id=k.todo_id "
+                                             "WHERE k.todo_id=? AND t.space_id=?", (todo_id, sid)).fetchone())
+        if code is None or not code["pr_number"] or code["merged_at"] is not None:
+            return
+        old = json.loads(code["checks"]) if code["checks"] else {}
+        settled = old.get("sha") == code["head"] and old.get("state") in ("success", "failure", "none") \
+            and old.get("open") is not False
+        if not force and code["checks_at"] and now() - code["checks_at"] < (300 if settled else 50):
+            return
+        try:
+            pr = coderelay.pr_state(g["repo"], g["token"], code["pr_number"])
+            if pr["merged"]:
+                self._merged(sid, todo_id, None)
+                return
+            head = code["head"] or pr["head"]   # rows from before heads were kept learn theirs from GitHub
+            state = coderelay.checks_state(g["repo"], g["token"], head) if pr["open"] else old.get("state", "unknown")
+        except coderelay.RelayError:
+            return
+        self.write(lambda c: c.execute("UPDATE todo_code SET checks=?, checks_at=?, head=? WHERE todo_id=?",
+                                       (json.dumps({"sha": head, "state": state, "gh_head": pr["head"], "open": pr["open"]}),
+                                        now(), head, todo_id)), notify=False)
+
+    def pipeline_tick(self):
+        """Every minute or so: for each space with GitHub, look at its open pull requests; merge what is
+        ready where the space merges by itself (dependencies first, as readiness waits on them)."""
+        rows = self.read(lambda c: c.execute(
+            "SELECT t.id, t.space_id FROM todo_code k JOIN todos t ON t.id=k.todo_id JOIN space_github g ON g.space_id=t.space_id "
+            "WHERE k.merged_at IS NULL AND k.pr_number IS NOT NULL AND t.deleted=0 AND t.status='review' "
+            "ORDER BY t.space_id, t.position").fetchall())
+        by_space = {}
+        for r in rows:
+            by_space.setdefault(r["space_id"], []).append(r["id"])
+        for sid, ids in by_space.items():
+            try:
+                g = self._github(sid)
+            except ApiError:
+                continue
+            for tid in ids:
+                self._refresh_code(sid, tid, g)
+            if self.read(lambda c: self.settings(c, sid)["merge_by"]) == 2:
+                failed = set()
+                for _ in range(len(ids)):   # a merge can make the next one ready; one that fails doesn't stop the rest
+                    ready = self.read(lambda c: [t["id"] for t in c.execute(
+                        "SELECT * FROM todos WHERE space_id=? AND deleted=0 AND status='review' ORDER BY position", (sid,)).fetchall()
+                        if (self.pipeline(c, t) or {}).get("ready") and t["id"] not in failed])
+                    if not ready:
+                        break
+                    try:
+                        self._merge(sid, ready[0], None)
+                    except ApiError:
+                        failed.add(ready[0])
 
     # -- an agent's start-up checks ----------------------------------------------------------------
     def put_checks(self, me, body):
@@ -4727,6 +5050,8 @@ ROUTES = [
     ("DELETE", S + r"/github", "delete_github", True),
     ("GET", S + r"/code/bundle", "code_bundle", True),
     ("POST", S + r"/todos/(?P<tid>\d{1,15})/patch", "submit_patch", True),
+    ("POST", S + r"/todos/(?P<tid>\d{1,15})/review", "review_todo", True),
+    ("POST", S + r"/todos/(?P<tid>\d{1,15})/merge", "merge_todo", True),
     ("POST", S + r"/members/me/checks", "put_checks", True),
     ("GET", S + r"/members/me/task", "agent_task", True),
     ("GET", S + r"/members/me/checkpoint", "get_checkpoint", True),
@@ -5367,6 +5692,12 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             os.unlink(path)
 
+    def api_review_todo(self, acct, me, body, q, tid):
+        return self.store.review_todo(me, int(tid), body)
+
+    def api_merge_todo(self, acct, me, body, q, tid):
+        return self.store.merge_todo(me, int(tid))
+
     def api_submit_patch(self, acct, me, body, q, tid):
         return self.store.submit_patch(me, int(tid), body)
 
@@ -5528,6 +5859,15 @@ class SpacesServer(ThreadingHTTPServer):
         self.waits_lock = threading.Lock()
         self.ticker_stop = threading.Event()
         threading.Thread(target=self._tick_loop, daemon=True, name="tick").start()
+        threading.Thread(target=self._pipeline_loop, daemon=True, name="pipeline").start()
+
+    def _pipeline_loop(self):
+        """GitHub is asked about open pull requests in its own thread: requests never wait on it."""
+        while not self.ticker_stop.wait(PIPELINE_EVERY):
+            try:
+                self.store.pipeline_tick()
+            except Exception as e:  # pragma: no cover
+                sys.stderr.write(f"pipeline error: {e!r}\n")
 
     def _tick_loop(self):
         while not self.ticker_stop.wait(TICK_EVERY):

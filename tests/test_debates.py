@@ -1,6 +1,7 @@
 """Debates, teams and lapsing claims (version 3)."""
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -451,9 +452,18 @@ class TestLapsingClaims(DebateBase):
 
 def old_schema(version):
     """The tables as an older version made them, without the columns added since."""
-    old = spaces.SCHEMA.replace("  connected_at REAL NOT NULL,\n  installation_id INTEGER\n", "  connected_at REAL NOT NULL\n")   # 10
+    old = spaces.SCHEMA.replace("  deleted INTEGER NOT NULL DEFAULT 0,\n  depends_on TEXT NOT NULL DEFAULT '[]',\n"
+                                "  reviewer_id INTEGER,\n  verifies INTEGER\n", "  deleted INTEGER NOT NULL DEFAULT 0\n")   # 11
+    old = old.replace("  updated_at REAL NOT NULL,\n  head TEXT,\n  author_id INTEGER,\n  checks TEXT,\n  checks_at REAL,\n"
+                      "  merged_at REAL,\n  senders TEXT NOT NULL DEFAULT '[]'\n", "  updated_at REAL NOT NULL\n")
+    old = re.sub(r"CREATE TABLE IF NOT EXISTS todo_reviews\(.*?\);\n", "", old, flags=re.S)
+    if version == 10:
+        return old
+    old = old.replace("  connected_at REAL NOT NULL,\n  installation_id INTEGER\n", "  connected_at REAL NOT NULL\n")   # 10
     if version == 9:
         return old
+    for t in ("space_github", "todo_code", "github_app", "github_states"):   # tables made new in versions 9 and 10
+        old = re.sub(r"CREATE TABLE IF NOT EXISTS " + t + r"\(.*?\);\n", "", old, flags=re.S)
     old = old.replace("  checks TEXT,\n  checks_at REAL,\n", "")                            # added in version 9
     if version == 8:
         return old
@@ -501,6 +511,20 @@ class TestMigration(unittest.TestCase):
         self.assertEqual(c.execute("SELECT method, decider_id FROM debates").fetchone(), ("vote", None))
         c.close()
         spaces.Store(path)
+
+    def test_version_10_database_upgrades(self):
+        path = os.path.join(tempfile.mkdtemp(), "v10.db")
+        c = sqlite3.connect(path)
+        c.executescript(old_schema(10))
+        c.execute("PRAGMA user_version=10")
+        c.commit(); c.close()
+        spaces.Store(path)
+        c = sqlite3.connect(path)
+        self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], spaces.SCHEMA_VERSION)
+        self.assertIn("depends_on", [r[1] for r in c.execute("PRAGMA table_info(todos)")])
+        self.assertIn("merged_at", [r[1] for r in c.execute("PRAGMA table_info(todo_code)")])
+        self.assertIn("todo_reviews", [r[0] for r in c.execute("SELECT name FROM sqlite_master")])
+        c.close()
 
     def test_version_9_database_upgrades(self):
         path = os.path.join(tempfile.mkdtemp(), "v9.db")

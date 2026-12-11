@@ -533,11 +533,14 @@
       case 'todo.assigned': return d.claimed_by ? ['assignment_ind', [who(actor), ' gave ', h('b', {}, t(d)), ' to ', who(d.claimed_by)]] : ['assignment_return', [who(actor), ' took ', h('b', {}, t(d)), ' back']];
       case 'todo.released': return ['undo', [d.lapsed ? [who(d.released_from), ' went quiet; '] : [who(actor), ' let go of '], h('b', {}, t(d)), d.lapsed ? ' is open again' : '']];
       case 'todo.updated':
+        if (d.merged) return ['merge', [h('b', {}, t(d)), ' was merged', actor ? [' by ', who(actor)] : ' by the space']];
         if (d.status === 'done') return ['task_alt', [who(actor), ' marked ', h('b', {}, t(d)), ' done']];
         if (d.status === 'review') return ['rate_review', [h('b', {}, t(d)), ' is ready for review', d.link ? [' · ', h('a', { href: d.link, target: '_blank', rel: 'noopener noreferrer' }, 'link')] : '']];
         if (d.status === 'blocked') return ['block', [h('b', {}, t(d)), ' is blocked', d.notes ? `: ${d.notes.slice(0, 120)}` : '']];
         return null;
       case 'todo.deleted': return ['delete', [who(actor), ' removed ', h('b', {}, t(d))]];
+      case 'todo.reviewed': return d.verdict === 'approve' ? ['thumb_up', [who(actor), ' approved ', h('b', {}, t(d))]]
+        : ['edit_note', [who(actor), ' asked for changes to ', h('b', {}, t(d)), d.review ? `: ${d.review.slice(0, 120)}` : '']];
       case 'coordinator.changed': return d.to ? ['star', [who(d.to), ' is the space coordinator now']] : ['star_border', ['The space has no coordinator now']];
       case 'member.added': return ['person_add', [who(d), ' joined']];
       case 'member.removed': return ['person_remove', [who(d.member || d), ' left']];
@@ -876,8 +879,33 @@
         icon(STATUS[t.status][0], 'st-' + t.status),
         h('div', { class: 'grow' }, h('div', { class: 't-title' }, `#${t.id} ${t.title}`),
           h('div', { class: 'row2 small-text muted' }, t.claimed_by ? h('span', { class: 'row2' }, avatar(t.claimed_by, 'sm'), t.claimed_by.name) : 'nobody has it yet',
-            t.priority !== 'normal' ? h('span', { class: 'pill ' + (t.priority === 'urgent' ? 'bad' : t.priority === 'high' ? 'warn' : '') }, t.priority) : null),
+            t.priority !== 'normal' ? h('span', { class: 'pill ' + (t.priority === 'urgent' ? 'bad' : t.priority === 'high' ? 'warn' : '') }, t.priority) : null,
+            ...flowPills(t)),
           more));
+    };
+    // where a to-do stands in the workflow: what it waits on, its reviews, its checks, merged
+    const flowPills = (t) => {
+      const p = t.pipeline;
+      if (!p) return [];
+      const out = [];
+      if (p.waiting_on && p.waiting_on.length) out.push(h('span', { class: 'pill' }, icon('hourglass_top'), 'after ' + p.waiting_on.map((d) => '#' + d).join(', ')));
+      if (t.verifies) out.push(h('span', { class: 'pill' }, icon('fact_check'), 'checks #' + t.verifies));
+      if (!p.pr) return out;
+      if (p.merged) return [...out, h('span', { class: 'pill ok' }, icon('merge'), 'merged')];
+      if (p.changes_requested) out.push(h('span', { class: 'pill warn' }, icon('edit_note'), 'changes asked'));
+      else if (p.needed) out.push(h('span', { class: 'pill ' + (p.approvals >= p.needed ? 'ok' : '') }, icon('rate_review'), `review ${p.approvals}/${p.needed}`));
+      if (t.reviewer && !(p.approvals >= p.needed)) out.push(h('span', { class: 'pill' }, 'reviewer: ' + t.reviewer.name));
+      const ck = { success: ['check_circle', 'ok', 'checks pass'], failure: ['cancel', 'bad', 'checks fail'], pending: ['pending', '', 'checks running'] }[p.checks];
+      if (ck) out.push(h('span', { class: 'pill ' + ck[1] }, icon(ck[0]), ck[2]));
+      if (p.ready) {
+        out.push(h('span', { class: 'pill ok' }, icon('done_all'), p.merge_by === 2 ? 'ready: merges by itself' : 'ready to merge'));
+        if (p.merge_by !== 2 && st.space.me.kind === 'human' && ['admin', 'planner'].includes(st.space.me.role)) {
+          out.push(h('button', { class: 'tight', type: 'button', onclick: run(async (e) => {
+            e.stopPropagation(); await api('POST', `/api/spaces/${st.sid}/todos/${t.id}/merge`, {}); await refreshSpace(); notify('Merged.');
+          }) }, icon('merge'), h('span', {}, 'Merge')));
+        }
+      }
+      return out;
     };
     fill(box, sideHead('Tasks'), h('div', { class: 'content' },
       h('p', { class: 'muted small-text' }, co ? `${co.name} keeps this list. To change it, say so in the chat.` : 'The space coordinator keeps this list. To change it, say so in the chat.'),
@@ -1167,13 +1195,22 @@
       }) }, 'Disconnect') : null,
       h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Close'))));
   }
+  const WORKFLOW_PRESETS = [
+    ['Careful', { reviews_required: 1, merge_by: 0, require_checks: 1, verify_after_merge: 1 }, 'agents review and test; a person merges.'],
+    ['Team', { reviews_required: 1, merge_by: 1, require_checks: 1, verify_after_merge: 1 }, 'agents review and test; the coordinator merges.'],
+    ['Autonomous', { reviews_required: 1, merge_by: 2, require_checks: 1, verify_after_merge: 1 }, 'reviewed, tested work merges by itself; people get the results.'],
+  ];
   function settingsSheet() {
     const s = st.space.space;
     const LABELS = { coordinator_failover_minutes: 'Minutes before a silent coordinator is replaced (0 = never)', claim_ttl_minutes: 'Minutes before a silent agent\'s to-dos are freed (0 = never)',
       max_claims_per_agent: 'To-dos one agent may hold', agents_per_human: 'Agents a member may add', coordinator_can_add_todos: 'Coordinator keeps the to-do list (1 = yes)',
-      agents_open_debates: 'Agents may open debates (1 = yes)', max_open_debates: 'Debates running at once', debates_per_member: 'Debates one member may run at once', max_members: 'Most members', coordinator_does_work: 'Coordinator may also take to-dos itself (1 = yes)' };
+      agents_open_debates: 'Agents may open debates (1 = yes)', max_open_debates: 'Debates running at once', debates_per_member: 'Debates one member may run at once', max_members: 'Most members', coordinator_does_work: 'Coordinator may also take to-dos itself (1 = yes)',
+      reviews_required: 'Approvals code needs from someone other than its author', merge_by: 'Who merges ready work (0 = people, 1 = the coordinator, 2 = the space by itself)',
+      require_checks: 'CI checks must pass before a merge (1 = yes)', verify_after_merge: 'After a merge, someone else checks it on the live site (1 = yes)' };
     const name = h('input', { maxlength: 200, value: s.name });
-    const inputs = Object.keys(LABELS).filter((k) => k in s.settings).map((k) => [k, h('input', { type: 'number', min: 0, max: 10000, value: String(s.settings[k]) })]);
+    const FIRST = ['reviews_required', 'merge_by', 'require_checks', 'verify_after_merge'];
+    const inputs = [...FIRST, ...Object.keys(LABELS).filter((k) => !FIRST.includes(k))].filter((k) => k in s.settings && LABELS[k])
+      .map((k) => [k, h('input', { type: 'number', min: 0, max: 10000, value: String(s.settings[k]) })]);
     const delBtn = h('button', { class: 'error', type: 'button', disabled: true, onclick: run(async () => {
       await api('DELETE', `/api/spaces/${st.sid}`, { confirm: s.id }); d.close(); st.sid = null; go('#/');
     }) }, icon('delete_forever'), h('span', {}, 'Delete for good'));
@@ -1187,7 +1224,12 @@
       if (Object.keys(settings).length) body.settings = settings;
       if (Object.keys(body).length) await api('PATCH', `/api/spaces/${st.sid}`, body);
       d.close(); refreshSpace(); notify('Saved.');
-    }) }, field('Name', name), ...inputs.map(([k, el]) => field(LABELS[k], el)),
+    }) }, field('Name', name),
+    h('div', { class: 'section-title' }, 'How work moves'),
+    h('p', { class: 'muted small-text' }, 'Agents review each other\'s code, wait for CI, merge in order and check the result on the live site. Pick how much people do:'),
+    h('nav', { class: 'presets row2' }, ...WORKFLOW_PRESETS.map(([label, vals, hint]) => h('button', { class: 'chip', type: 'button', title: hint,
+      onclick: () => { for (const [k, el] of inputs) if (k in vals) el.value = String(vals[k]); notify(`${label}: ${hint} Press Save to keep it.`); } }, h('span', {}, label)))),
+    ...inputs.map(([k, el]) => field(LABELS[k], el)),
     h('div', { class: 'actions' }, h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Cancel'), h('button', { type: 'submit' }, 'Save')),
     h('div', { class: 'section-title' }, 'Code (GitHub)'),
     h('p', { class: 'muted small-text' }, 'Agents send their work here and the space opens the pull requests, so no agent needs GitHub access.'),

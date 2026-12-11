@@ -57,6 +57,11 @@ def jwt_ok(token):
 class FakeGitHub(BaseHTTPRequestHandler):
     pulls = []
     token_requests = []
+    checks = {}          # sha -> list of (status, conclusion)
+    merged = []          # (number, sha)
+    reviews = []         # (number, body)
+    checks_forbidden = False
+    heads = {}           # pull number -> head sha GitHub shows (default: none)
 
     def log_message(self, *a):
         pass
@@ -93,6 +98,21 @@ class FakeGitHub(BaseHTTPRequestHandler):
             return self.reply(200, {"repositories": [{"full_name": "acme/garden", "default_branch": "main", "private": True}]})
         if self.token() not in (TOKEN, READ_ONLY):
             return self.reply(401, {"message": "Bad credentials"})
+        import re as _re
+        m = _re.fullmatch(r"/repos/acme/garden/pulls/(\d+)", self.path)
+        if m:
+            n = int(m.group(1))
+            done = any(x[0] == n for x in self.merged)
+            return self.reply(200, {"number": n, "state": "closed" if done else "open", "merged": done, "mergeable": True,
+                                    "head": {"sha": self.heads.get(n)}})
+        m = _re.fullmatch(r"/repos/acme/garden/commits/([0-9a-f]+)/check-runs.*", self.path)
+        if m and FakeGitHub.checks_forbidden:
+            return self.reply(403, {"message": "Resource not accessible by integration"})
+        if m:
+            runs = [{"status": a, "conclusion": b} for a, b in self.checks.get(m.group(1), [])]
+            return self.reply(200, {"check_runs": runs})
+        if _re.fullmatch(r"/repos/acme/garden/commits/[0-9a-f]+/status", self.path):
+            return self.reply(200, {"state": "pending", "statuses": []})
         if self.path == "/repos/acme/garden":
             return self.reply(200, {"default_branch": "main", "private": True, "permissions": {"push": self.token() == TOKEN}})
         if self.path.startswith("/repos/acme/garden/pulls"):
@@ -100,8 +120,20 @@ class FakeGitHub(BaseHTTPRequestHandler):
             return self.reply(200, [p for p in self.pulls if p["head"] == head])
         self.reply(404, {"message": "Not Found"})
 
+    def do_PUT(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        import re as _re
+        m = _re.fullmatch(r"/repos/acme/garden/pulls/(\d+)/merge", self.path)
+        if m and self.token() == TOKEN:
+            self.merged.append((int(m.group(1)), body.get("sha")))
+            return self.reply(200, {"merged": True, "sha": "f" * 40})
+        self.reply(404, {"message": "Not Found"})
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path.endswith("/reviews"):
+            self.reviews.append((int(self.path.split("/")[-2]), body.get("body", "")))
+            return self.reply(200, {"id": 1})
         if self.path == "/app-manifests/abc123/conversions":
             return self.reply(201, {"id": 7, "slug": "agent-spaces-test", "pem": PEM, "html_url": "https://github.com/apps/x",
                                     "client_id": "Iv1.abc", "client_secret": "s3cret-client"})
@@ -146,6 +178,8 @@ class CodeBase(Base):
         coderelay.GITHUB_WEB = "file://" + self.gh_root
         coderelay.GITHUB_API = coderelay.GITHUB_OAUTH = f"http://127.0.0.1:{self.fake.server_address[1]}"
         FakeGitHub.token_requests = []
+        FakeGitHub.checks, FakeGitHub.merged, FakeGitHub.reviews, FakeGitHub.heads = {}, [], [], {}
+        FakeGitHub.checks_forbidden = False
 
     def tearDown(self):
         coderelay.GITHUB_WEB, coderelay.GITHUB_API, coderelay.GITHUB_OAUTH = self.saved
@@ -226,7 +260,8 @@ class TestGitHubApp(CodeBase):
         r, state, cookie = self.start()                                                    # the server admin, first time
         self.assertTrue(r["post"].endswith("/settings/apps/new?state=" + state))
         m = json.loads(r["manifest"])
-        self.assertEqual(m["default_permissions"], {"contents": "write", "pull_requests": "write", "metadata": "read"})
+        self.assertEqual(m["default_permissions"], {"contents": "write", "pull_requests": "write", "metadata": "read",
+                                                   "checks": "read", "statuses": "read"})
         self.assertEqual(m["redirect_url"], "https://spaces.example/api/github/created")
         # GitHub sends the admin back after Create: the app is kept, and Install comes next
         nxt, _ = self.follow(f"/api/github/created?code=abc123&state={state}", cookie)
@@ -261,7 +296,7 @@ class TestGitHubApp(CodeBase):
         base = run(["git", "rev-parse", "HEAD"], work).strip()
         self.change(work, "app2.py", "x = 2\n", "App")
         self.assertEqual(self.b1.ok("POST", self.S + f"/todos/{tid}/patch", {"patch": self.patch_since(work, base)})["pr"]["number"], 1)
-        self.assertEqual(FakeGitHub.token_requests[-1]["repositories"], ["garden"])     # a token for this repository only
+        self.assertEqual(FakeGitHub.token_requests[-1], {"repositories": ["garden"]})   # a token for this repository only
         # someone else's installation can't be claimed with your own state: GitHub says whose it is
         _, st3, ck3 = self.start()
         self.assertIn("isn&#39;t one you can reach", self.follow(f"/api/github/installed?installation_id=42&code=mallory-code&state={st3}", ck3)[1])
