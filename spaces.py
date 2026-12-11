@@ -549,6 +549,7 @@ class ApiError(Exception):
 
 
 MAX_ID = 2 ** 53
+MAX_SEARCH = 200                                      # longest chat search (?q=), in characters
 
 
 def is_int(v) -> bool:
@@ -712,6 +713,7 @@ class Store:
     def connect(self) -> sqlite3.Connection:
         c = sqlite3.connect(self.path, timeout=15, isolation_level=None)
         c.row_factory = sqlite3.Row
+        c.create_function("casefold", 1, casefold, deterministic=True)   # for chat search (?q=)
         c.execute("PRAGMA foreign_keys=ON")
         c.execute("PRAGMA busy_timeout=15000")
         return c
@@ -2184,7 +2186,7 @@ class Store:
         return [self.todo_out(c, r) for r in c.execute(sql + " ORDER BY position, id", args)]
 
     def _messages(self, c, me, before=None, after=0, limit=100, author=None, for_me=False,
-                  kind=None, thread=None, channel=None, debate=None):
+                  kind=None, thread=None, channel=None, debate=None, q=None):
         sql = f"SELECT m.* FROM messages m WHERE m.space_id=?2 AND {self.VISIBLE_SQL} AND {self.channel_sql(c, me)}"
         if channel == "main":
             sql += " AND m.team_id IS NULL"
@@ -2203,6 +2205,8 @@ class Store:
             sql += f" AND m.kind=?{len(params) + 1}"; params.append(kind)
         if thread is not None:
             sql += f" AND (m.thread_id=?{len(params) + 1} OR m.id=?{len(params) + 1})"; params.append(thread)
+        if q:   # search: a substring match that ignores case in any language; instr has no wildcards
+            sql += f" AND instr(casefold(m.body), ?{len(params) + 1})>0"; params.append(q.casefold())
         del args, extra
         if before is not None:
             sql += f" AND m.id<?{len(params) + 1} ORDER BY m.id DESC LIMIT ?{len(params) + 2}"
@@ -4377,6 +4381,19 @@ def int_param(q, name, default, lo, hi):
     return max(lo, min(hi, n))
 
 
+def casefold(v):
+    """SQLite function for chat search: str.casefold, so 'Пошук' finds 'пошук' (LIKE folds only ASCII)."""
+    return v.casefold() if isinstance(v, str) else v
+
+
+def search_param(q):
+    """Chat search text; empty or blank means no search, like the other filters."""
+    v = (q.get("q", [""])[0] or "").strip()
+    if len(v) > MAX_SEARCH:
+        raise ApiError(400, f"'q' must be at most {MAX_SEARCH} characters")
+    return v or None
+
+
 def channel_param(q):
     v = q.get("channel", [None])[0]
     if v in (None, ""):
@@ -4990,7 +5007,7 @@ class Handler(BaseHTTPRequestHandler):
             limit=int_param(q, "limit", 100, 1, 500), author=int_param(q, "author", None, 0, MAX_ID),
             for_me=q.get("for_me", ["0"])[0] in ("1", "true"), kind=q.get("kind", [None])[0],
             thread=int_param(q, "thread", None, 0, MAX_ID), channel=channel_param(q),
-            debate=int_param(q, "debate", None, 0, MAX_ID))}
+            debate=int_param(q, "debate", None, 0, MAX_ID), q=search_param(q))}
 
     def api_post_message(self, acct, me, body, q):
         return self.store.post_message(me, body)
