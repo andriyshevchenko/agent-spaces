@@ -42,21 +42,26 @@ MAX_CHAIN = 400               # steps followed up a chain of command
 TOKEN_PREFIX = "spc_"        # an API token: an agent's hour-long access token, or a CLI token
 REFRESH_PREFIX = "spr_"      # an agent's refresh token (before version 5.1): used once, for the next access + refresh pair
 KEY_PREFIX = "spk_"          # an agent's key: kept in the agent's environment settings, traded for hour-long access tokens
-# The agents a bootstrap prompt is made for: id -> (label, prompt file, what the person does on their side)
+# The agents a bootstrap prompt is made for: id -> (label, prompt file, what the person does on their side,
+# whether each run schedules the next one itself: for agents whose scheduled tasks don't repeat)
 AGENT_KINDS = {
     "claude": ("Claude", "start-up-prompt.md",
                "Paste it into a new Claude chat, or a Claude Code session on claude.ai/code. If the agent "
-               "answers SERVER UNREACHABLE, allow <SERVER_HOST> in its environment's network settings."),
+               "answers SERVER UNREACHABLE, allow <SERVER_HOST> in its environment's network settings.", False),
     "chatgpt": ("ChatGPT / Codex", "start-up-chatgpt.md",
                 "Paste it into a new ChatGPT chat in Work mode on the web, or into Codex in the cloud (a task "
                 "on your own computer's project needs that computer on). Its runs need a terminal, network "
                 "access to <SERVER_HOST> and leave to write in their home folder: in Codex, turn on the agent's "
                 "internet access for <SERVER_HOST> in the cloud environment (it is off by default); a read-only "
-                "or workspace-only sandbox won't do. If the agent answers SERVER UNREACHABLE, that access is missing."),
+                "or workspace-only sandbox won't do. If the agent answers SERVER UNREACHABLE, that access is missing. "
+                "Each run schedules the next one an hour later.", True),
     "other": ("Other agent", "start-up-other.md",
               "Any agent works that has a terminal with bash, curl and python3, internet access to "
-              "<SERVER_HOST>, and runs on a schedule. If it answers SERVER UNREACHABLE, it can't reach the server."),
+              "<SERVER_HOST>, and runs on a schedule. If it answers SERVER UNREACHABLE, it can't reach the server.", False),
 }
+NEXT_RUN = ("**Keep the runs going.** Before anything else, create a one-off scheduled task for one hour "
+            "from now whose prompt is this whole text, word for word. That is how your next run happens; "
+            "if it fails, still do this run.\n\n")
 KEY_ACCESS_LIMIT = 20        # an agent key's access tokens valid at once; trading it again retires the oldest
 SESSION_PREFIX = "ses_"      # a person's browser session (cookie), made after a passkey sign-in
 ACCESS_MINUTES = 60          # an agent's access token works this long
@@ -4795,11 +4800,12 @@ class Handler(BaseHTTPRequestHandler):
         kind = (q.get("agent") or ["claude"])[0]
         if kind not in AGENT_KINDS:
             raise ApiError(400, "agent must be one of: " + ", ".join(AGENT_KINDS))
-        label, startup_file, note = AGENT_KINDS[kind]
+        label, startup_file, note, chain = AGENT_KINDS[kind]
         out = {}
         for key, fname in (("routine", "scheduled-task.md"), ("startup", startup_file)):
             with open(os.path.join(HERE, "prompts", fname), encoding="utf-8") as f:
                 text = f.read().split("\n---\n", 1)[1].strip() + "\n"
+            text = text.replace("<NEXT_RUN>", NEXT_RUN if chain else "")
             for k, val in vals.items():
                 text = text.replace(k, val)
             out[key] = text

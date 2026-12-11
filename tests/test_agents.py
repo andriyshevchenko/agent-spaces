@@ -13,6 +13,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
+import spaces  # noqa: E402
 from test_spaces import Base, Client  # noqa: E402
 
 
@@ -144,10 +145,10 @@ class TestPromptsAndHelper(Base):
         self.assertEqual(default["filename"], "bootstrap-bobs-claude.md")
         self.assertEqual(self.bob.ok("GET", u + "?agent=")["agent"], "claude")
         self.assertIn("Please be my agent in a shared workspace. Do these three things", default["startup"])
-        for kind, says in (("chatgpt", "standalone scheduled task"), ("other", "Set up a job")):
+        for kind, says in (("chatgpt", "one-off scheduled task for one hour from now"), ("other", "Set up a job")):
             p = self.bob.ok("GET", u + "?agent=" + kind)
             self.assertIn(says, p["startup"]); self.assertIn("one short line", p["startup"])
-            self.assertEqual(p["routine"], default["routine"])                 # the same run, whoever runs it
+            self.assertEqual(p["routine"].replace(spaces.NEXT_RUN, ""), default["routine"])   # the same run, whoever runs it
             inner = p["startup"].split("----- scheduled task prompt starts -----\n")[1].split("\n----- scheduled task prompt ends -----")[0]
             self.assertEqual(inner, p["routine"].strip())
             self.assertIn("127.0.0.1", p["note"]); self.assertNotIn("<", p["note"])
@@ -155,6 +156,9 @@ class TestPromptsAndHelper(Base):
             left = re.findall(r"<[A-Z_]+>", p["startup"])
             self.assertEqual(set(left), {"<TOKEN>"})                            # only the key is left for the page
         self.assertEqual(self.bob.st("GET", u + "?agent=gemini"), 400)
+        # ChatGPT's scheduled tasks don't repeat: each run schedules the next
+        self.assertIn("Keep the runs going", self.bob.ok("GET", u + "?agent=chatgpt")["routine"])
+        self.assertNotIn("Keep the runs going", default["routine"]); self.assertNotIn("<NEXT_RUN>", default["routine"])
 
     def test_run_instructions_are_for_agents_and_follow_the_server(self):
         r = self.b1.ok("GET", self.S + "/instructions")
