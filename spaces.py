@@ -98,6 +98,11 @@ STATIC_FILES = {
     "app.js": "text/javascript; charset=utf-8",
     "app.css": "text/css; charset=utf-8",
     "favicon.svg": "image/svg+xml",
+    "markdown.js": "text/javascript; charset=utf-8",
+    # Beer CSS (Material Design 3, MIT), kept here so the page loads nothing from elsewhere
+    "vendor/beer-5.0.3.min.css": "text/css; charset=utf-8",
+    "vendor/material-symbols-outlined.woff2": "font/woff2",
+    "vendor/material-symbols-subset.woff2": "font/woff2",
 }
 
 SCHEMA = """
@@ -405,7 +410,8 @@ def now() -> float:
 def iso(ts):
     if ts is None:
         return None
-    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # milliseconds, so the page can put chat messages and to-do changes made in the same second in order
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
 def hash_token(token: str) -> str:
@@ -3868,7 +3874,9 @@ class Handler(BaseHTTPRequestHandler):
                 data = f.read()
         except OSError:
             return self.send_json(404, {"error": "not found"})
-        self._headers(200, STATIC_FILES[name], len(data), "no-cache")
+        # vendor files carry their version in the name, so they never change
+        self._headers(200, STATIC_FILES[name], len(data),
+                      "public, max-age=31536000, immutable" if name.startswith("vendor/") else "no-cache")
         if self.command != "HEAD":
             self.wfile.write(data)
 

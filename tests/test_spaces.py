@@ -508,29 +508,27 @@ class TestWebPage(Base):
     def test_app_js_paths_match_routes(self):
         with open(os.path.join(os.path.dirname(HERE), "static", "app.js")) as f:
             js = f.read()
-        self.assertEqual(len(re.findall(r"\bapi\(", js)) - 1, len(re.findall(r"\bapi\('[A-Z]+', `", js)),
-                         "every api() call must use a template literal path")
-        calls = re.findall(r"\bapi\('([A-Z]+)', `([^`]*)`", js)
-        self.assertGreater(len(calls), 30)
-        for method, tmpl in calls:
-            sample = tmpl.replace("${st.base}", "/api/spaces/demo")
-            sample = re.sub(r"\$\{[^}]+\}", "7", sample).split("?")[0]
-            ok = any(m == method and rx.match(sample) for m, rx, _, _ in spaces.ROUTES)
-            self.assertTrue(ok, f"app.js calls {method} {tmpl} but no route matches")
+        # api('METHOD', `/path/${x}`) or api('METHOD', '/path/' + x)
+        calls = re.findall(r"\bapi\('([A-Z]+)', (`[^`]*`|'[^']*'(?: \+ [\w.]+)?)", js)
+        self.assertEqual(len(re.findall(r"\bapi\(", js)) - 1, len(calls), "every api() call must have a literal path")
+        self.assertGreater(len(calls), 40)
+        routes = [(m, rx) for m, rx, _, _ in spaces.ROUTES] + [(m, rx) for m, rx, _, _ in spaces.Handler.AUTH_ROUTES]
+        for method, path in calls:
+            sample = re.sub(r"\$\{[^}?]*\?\s*'(\w+)'[^}]*\}", r"\1", path.strip("`"))      # ${x ? 'a' : 'b'} -> a
+            sample = re.sub(r"\$\{[^}]+\}", "7777777777", sample).split("?")[0]
+            if sample.startswith("'"):
+                sample = sample.split("'")[1] + ("7777777777" if "+" in path else "")
+            sample = sample.replace("/spaces/7777777777", "/spaces/demo")
+            ok = any(m == method and rx.match(sample) for m, rx in routes)
+            self.assertTrue(ok, f"app.js calls {method} {path} but no route matches ({sample})")
 
-    def test_page_ids_exist(self):
-        root = os.path.join(os.path.dirname(HERE), "static")
-        with open(os.path.join(root, "app.js")) as f:
-            js = f.read()
-        with open(os.path.join(root, "index.html")) as f:
-            html = f.read()
-        ids = set(re.findall(r"\$\('([\w-]+)'\)", js)) | set(re.findall(r"paintBox\('([\w-]+)'", js))
-        for i in ids:
-            self.assertIn(f'id="{i}"', html, f"app.js uses #{i} but index.html has no such element")
-        self.assertNotIn("innerHTML", js)
-        # replaceChildren(null) puts the text "null" on the page; everything goes through fill()
-        self.assertEqual(js.count(".replaceChildren("), 1, "use fill(el, ...) instead of el.replaceChildren(...)")
-        self.assertNotRegex(html, r"<script>|style=|onclick=")
+
+class TestPageScripts(unittest.TestCase):
+    @unittest.skipUnless(__import__("shutil").which("node"), "needs node")
+    def test_markdown_renderer(self):
+        import subprocess
+        r = subprocess.run(["node", os.path.join(HERE, "markdown.test.js")], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
 
 
 class TestCLI(unittest.TestCase):

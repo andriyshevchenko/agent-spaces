@@ -1,21 +1,10 @@
-// Agent Spaces web page. No framework, no inline code (strict CSP).
-// All text from the server is put on the page with textContent, never as HTML.
-'use strict';
+// Agent Spaces web page: phone-first chat for people watching and steering their agents.
+// No build step, no inline code (strict CSP), and server text only ever becomes DOM text nodes.
 (() => {
-  const $ = (id) => document.getElementById(id);
-  const TOKEN_KEY = 'agent_spaces_token';
-  let token = '';
-  try { token = localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { token = ''; }
+  'use strict';
 
-  const st = {
-    gen: 0, me: null, sid: null, base: '', data: null, cursor: 0, readMark: 0,
-    older: [], thread: null, threadMsgs: [], replyTo: null, activity: [],
-    guardFor: null, guard: null, guardMember: null, dirty: new Set(),
-    debates: [], debateId: null, debate: null,
-    f: { todoStatus: '', todoWho: '', chatForMe: false, chatAuthor: '', chatChannel: '', actActor: '', actTodo: null },
-  };
-
-  // ---------- small helpers ----------
+  // -- tiny DOM helpers --------------------------------------------------------------------
+  const $ = (sel, root) => (root || document).querySelector(sel);
   function h(tag, attrs, ...kids) {
     const el = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs || {})) {
@@ -29,1159 +18,1041 @@
     }
     for (const kid of kids.flat(Infinity)) {
       if (kid === null || kid === undefined || kid === false) continue;
-      el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+      el.append(kid instanceof Node ? kid : String(kid));
     }
     return el;
   }
-  // Element.replaceChildren turns null, undefined and false into text ("null"); skip them like h() does.
+  // Element.replaceChildren turns null into the text "null"; this skips empty children like h() does.
   const fill = (el, ...kids) => el.replaceChildren(...kids.flat(Infinity).filter((k) => k !== null && k !== undefined && k !== false));
-  const opt = (value, label, selected) => h('option', { value, text: label, selected });
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const safeUrl = (u) => (/^https?:\/\//i.test(u || '') ? u : null);
-  function when(iso) {
+  const icon = (name, cls) => h('i', { class: cls || null, 'aria-hidden': 'true' }, name);
+  const iconBtn = (name, label, onclick, cls) => h('button', { class: 'circle transparent ' + (cls || ''), title: label, 'aria-label': label, type: 'button', onclick }, icon(name));
+  const md = (text, extra) => {
+    const names = (st.space && st.space.members || []).map((m) => m.name);
+    const el = h('div', { class: 'md ' + (extra || '') }, ...Markdown.render(text, h, { names }));
+    if (st.space) el.querySelectorAll('.mention').forEach((s) => { if (s.dataset.name === st.space.me.name) s.classList.add('me'); });
+    return el;
+  };
+
+  // -- time ------------------------------------------------------------------------------------
+  const pad = (n) => String(n).padStart(2, '0');
+  const hm = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  function dayLabel(d) {
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const x = new Date(d); x.setHours(0, 0, 0, 0);
+    const diff = Math.round((today - x) / 86400000);
+    if (diff === 0) return 'Today';
+    if (diff === 1) return 'Yesterday';
+    return d.toLocaleDateString([], { weekday: diff < 7 ? 'long' : undefined, day: 'numeric', month: 'long', year: d.getFullYear() === today.getFullYear() ? undefined : 'numeric' });
+  }
+  function ago(iso) {
     if (!iso) return 'never';
-    const d = new Date(iso);
-    const s = (Date.now() - d.getTime()) / 1000;
+    const s = (Date.now() - new Date(iso).getTime()) / 1000;
     if (s < 60) return 'just now';
     if (s < 3600) return Math.floor(s / 60) + ' min ago';
     if (s < 86400) return Math.floor(s / 3600) + ' h ago';
-    return d.toLocaleString();
+    return new Date(iso).toLocaleDateString([], { day: 'numeric', month: 'short' });
   }
-  const exact = (iso) => (iso ? new Date(iso).toLocaleString() : '');
-  // The server's own notes give deadlines in UTC (agents read them too); show people their local time.
-  const localTimes = (text) => text.replace(/\b\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)/g, (iso) => {
-    const d = new Date(iso);
-    return Number.isNaN(d.getTime()) ? iso : d.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
-  });
-  function notify(msg, isErr) {
-    const el = $('status-line');
-    el.textContent = msg || '';
-    el.className = isErr ? 'err' : '';
-    clearTimeout(notify.t);
-    if (msg) notify.t = setTimeout(() => { el.textContent = ''; }, isErr ? 9000 : 3000);
-  }
-  function run(fn) {
-    return async (ev) => {
-      if (ev && ev.preventDefault) ev.preventDefault();
-      try { await fn(ev); } catch (e) { if (e.message !== 'signed out') notify(e.message, true); }
-    };
-  }
-  function nameTag(m) {
-    if (!m) return h('span', { class: 'muted', text: 'the server' });
-    const owner = m.owner && typeof m.owner === 'object' ? m.owner.name : m.owner;
-    return h('span', { class: m.kind === 'agent' ? 'agent' : 'human', text: m.name, title: owner ? 'agent of ' + owner : '' });
-  }
-  function secretBox(tok, who) {
-    const input = h('input', { readonly: true, value: tok });
-    return h('div', { class: 'secret' },
-      h('div', { class: 'hint', text: `New token for ${who}. It is shown only now. Give it to them privately, never in a chat or a space.` }),
-      input,
-      h('button', { type: 'button', class: 'small', text: 'Copy', onclick: run(async () => { await navigator.clipboard.writeText(tok); notify('Copied'); }) }),
-      h('button', { type: 'button', class: 'small ghost', text: 'Done', onclick: (e) => e.target.parentNode.remove() }));
-  }
-
-  async function api(method, path, body) {
-    const o = { method, headers: { Authorization: 'Bearer ' + token } };
-    if (body !== undefined) { o.headers['Content-Type'] = 'application/json'; o.body = JSON.stringify(body); }
-    const r = await fetch(path, o);
-    let js = null;
-    try { js = await r.json(); } catch (e) { js = null; }
-    if (r.status === 401) { signOut('That token does not work any more. Ask for a new one.'); throw new Error('signed out'); }
-    if (!r.ok) throw new Error((js && js.error) || ('HTTP ' + r.status));
-    return js;
-  }
-
-  // ---------- sign-in and routing ----------
-  function show(which) {
-    for (const id of ['login', 'dash', 'space']) $(id).hidden = id !== which;
-    $('logout').hidden = which === 'login';
-  }
-  function signOut(msg) {
-    token = '';
-    try { localStorage.removeItem(TOKEN_KEY); } catch (e) { /* ignore */ }
-    st.gen++;
-    st.me = null;
-    $('whoami').textContent = '';
-    $('crumb').textContent = '';
-    show('login');
-    $('login-error').textContent = msg || '';
-  }
-  function setToken(t) {
-    token = t;
-    try { localStorage.setItem(TOKEN_KEY, t); } catch (e) { /* private mode: token lives in memory */ }
-  }
-  async function route() {
-    st.gen++;
-    if (!token) { show('login'); return; }
-    const m = location.hash.match(/^#\/s\/([a-z0-9][a-z0-9-]{0,39})/);
-    try {
-      if (m) await openSpace(m[1]); else await openDash();
-    } catch (e) {
-      if (e.message !== 'signed out') { notify(e.message, true); if (m) location.hash = '#/'; }
-    }
-  }
-
-  // ---------- dashboard ----------
-  async function openDash() {
-    const g = st.gen;
-    st.sid = null;
-    $('crumb').textContent = '';
-    document.title = 'Agent Spaces';
-    await loadMe();
-    show('dash');
-    paintDash();
-    while (g === st.gen) {
-      await sleep(30000);
-      if (g !== st.gen) return;
-      try { await loadMe(); if (g === st.gen) paintDash(); } catch (e) { /* keep trying */ }
-    }
-  }
-  async function loadMe() {
-    st.me = await api('GET', `/api/me`);
-    const a = st.me.account;
-    $('whoami').textContent = `${a.name} (${a.kind === 'agent' ? 'agent' : 'person'})`;
-  }
-  function paintDash() {
-    const me = st.me;
-    fill($('dash-spaces'), ...(me.spaces.length ? me.spaces.map((s) => h('li', {},
-      h('div', { class: 'row' },
-        h('a', { href: '#/s/' + s.id, text: s.name }),
-        s.archived ? h('span', { class: 'badge', text: 'archived' }) : null,
-        s.mode === 'hierarchy' ? h('span', { class: 'badge', text: 'hierarchy' }) : null,
-        s.for_me ? h('span', { class: 'badge foryou', text: `${s.for_me} for you` }) : null,
-        s.unread ? h('span', { class: 'badge count', text: `${s.unread} new` }) : null),
-      h('div', { class: 'meta' }, `${s.role} · ${s.open_todos} open to-dos`),
-      s.goal ? h('div', { class: 'muted pre', text: s.goal.length > 200 ? s.goal.slice(0, 200) + '…' : s.goal }) : null))
-      : [h('li', { class: 'muted', text: 'You are not in any space yet. An admin can add you.' })]));
-    $('new-space-form').hidden = !me.can_create_spaces;
-    $('dash-agents-card').hidden = me.account.kind !== 'human';
-    fill($('dash-agents'), ...(me.agents.length ? me.agents.map(agentRow)
-      : [h('li', { class: 'muted', text: 'No agents yet. Add one from a space’s Members panel.' })]));
-    const a = me.account;
-    fill($('dash-me'),
-      h('div', { class: 'meta' }, `${a.active_tokens.length} active token(s). Signed in since this browser saved your token.`),
-      a.kind === 'human' ? h('button', { class: 'ghost small', text: 'Get a new token for me', onclick: run(async (ev) => {
-        if (!confirm('Get a new token? Your other tokens stop working, and this browser switches to the new one.')) return;
-        const out = await api('POST', `/api/accounts/me/tokens`, { label: 'web page' });
-        setToken(out.token);
-        $('dash-me').append(secretBox(out.token, 'you'));
-        notify('This browser now uses the new token.');
-      }) }) : h('div', { class: 'hint', text: 'Agents get new tokens from their owner.' }));
-  }
-  function agentRow(ag) {
-    const box = h('div');
-    const last = ag.active_tokens.map((t) => t.last_used_at).filter(Boolean).sort().pop();
-    return h('li', {},
-      h('div', { class: 'row' }, h('span', { class: 'agent', text: ag.name }),
-        ag.disabled ? h('span', { class: 'badge', text: 'paused' }) : null,
-        h('span', { class: 'meta', text: `${ag.spaces.length} space(s) · ${ag.active_tokens.length} token(s) · last active ${when(last || ag.last_seen_at)}` })),
-      h('div', { class: 'row' },
-        h('button', { class: 'small', text: 'New token', title: 'For a fresh session of this agent. The old token stops working.', onclick: run(async () => {
-          if (!confirm(`Issue a new token for ${ag.name}? Its current token stops working. Its history, claims and notes stay.`)) return;
-          const out = await api('POST', `/api/accounts/${ag.id}/tokens`, { label: 'from dashboard' });
-          fill(box, secretBox(out.token, ag.name));
-        }) }),
-        h('button', { class: 'small ghost', text: ag.disabled ? 'Resume' : 'Pause', onclick: run(async () => {
-          if (ag.disabled) await api('POST', `/api/accounts/${ag.id}/resume`);
-          else await api('POST', `/api/accounts/${ag.id}/pause`);
-          await loadMe(); paintDash();
-        }) })),
-      box);
-  }
-  $('new-space-form').addEventListener('submit', run(async () => {
-    const out = await api('POST', `/api/spaces`, { name: $('new-space-name').value, goal: $('new-space-goal').value, mode: $('new-space-mode').value });
-    $('new-space-name').value = ''; $('new-space-goal').value = ''; $('new-space-mode').value = 'council';
-    location.hash = '#/s/' + out.id;
-  }));
-
-  // ---------- space ----------
-  async function openSpace(sid) {
-    const g = st.gen;
-    if (st.sid !== sid) {
-      Object.assign(st, { older: [], noOlder: false, thread: null, threadMsgs: [], replyTo: null, activity: [], guardFor: null, guard: null,
-        debates: [], debateId: null, debate: null });
-      st.f = { todoStatus: '', todoWho: '', chatForMe: false, chatAuthor: '', chatChannel: '', actActor: '', actTodo: null };
-    }
-    st.sid = sid;
-    st.base = `/api/spaces/${sid}`;
-    if (!st.me) await loadMe();
-    const d = await api('GET', `${st.base}`);
-    if (g !== st.gen) return;
-    st.data = d;
-    st.cursor = d.cursor;
-    st.readMark = d.me.read_message_id;
-    show('space');
-    const recent = await api('GET', `${st.base}/events?tail=300&limit=500`);
-    st.activity = recent.events;
-    await loadDebates();
-    if (g !== st.gen) return;
-    paintSpace();
-    markRead();
-    pollLoop(g);
-  }
-  async function refresh(g) {
-    const d = await api('GET', `${st.base}`);
-    if (g !== st.gen) return;
-    const prev = st.data && st.data.messages.length ? st.data.messages[st.data.messages.length - 1].id : 0;
-    if (st.older.length && prev && !d.messages.some((m) => m.id === prev)) { st.older = []; st.noOlder = false; } // gap: start paging again
-    st.data = d;
-    if (st.thread) await loadThread(st.thread);
-    if (st.guardFor) await loadGuard(st.guardFor, true);
-    if (st.debatesDirty) { st.debatesDirty = false; await loadDebates(); }
-    if (g !== st.gen) return;
-    paintSpace();
-    markRead();
-  }
-  async function pollLoop(g) {
-    let fails = 0;
-    while (g === st.gen) {
-      try {
-        const r = await api('GET', `${st.base}/events?since=${st.cursor}&wait=25`);
-        if (g !== st.gen) return;
-        fails = 0;
-        st.cursor = r.cursor;
-        if (r.events.length) {
-          st.activity = st.activity.concat(r.events).slice(-1000);
-          if (r.events.some((e) => /^(debate|team|member)\./.test(e.type))) st.debatesDirty = true;
-          // At most one full reload every few seconds, so a busy space stays under the rate limit.
-          const wait = 3000 - (Date.now() - (st.lastRefresh || 0));
-          if (wait > 0) await sleep(wait);
-          if (g !== st.gen) return;
-          st.lastRefresh = Date.now();
-          await refresh(g);
-        }
-      } catch (e) {
-        if (g !== st.gen || e.message === 'signed out') return;
-        fails++;
-        notify('Connection problem: ' + e.message + '. Retrying…', true);
-        if (/no such space/.test(e.message)) { location.hash = '#/'; return; }
-        await sleep(Math.min(30000, 2000 * fails));
-      }
-    }
-  }
-  let readBusy = false;
-  async function markRead() {
-    if (readBusy || document.visibilityState !== 'visible' || !st.data) return;
-    const msgs = st.data.messages;
-    const top = msgs.length ? msgs[msgs.length - 1].id : 0;
-    if (top <= st.data.me.read_message_id) return;
-    readBusy = true;
-    try {
-      const out = await api('POST', `${st.base}/read`, { message_id: top });
-      st.data.me.read_message_id = out.read_message_id;
-      st.data.unread = out.unread; st.data.for_me = out.for_me;
-      paintUnread();
-    } catch (e) { /* not important */ } finally { readBusy = false; }
-  }
-  document.addEventListener('visibilitychange', () => { if (st.sid && st.data) markRead(); });
-
-  const isPlanner = () => ['admin', 'planner'].includes(st.data.me.role);
-  const isAdmin = () => st.data.me.role === 'admin';
-  const isCoord = () => !!(st.data.space.coordinator && st.data.space.coordinator.id === st.data.me.id);
-  const memberById = (id) => st.data.members.find((m) => m.id === id);
-  const mine = (m) => m.kind === 'agent' && m.owner && m.owner.id === st.data.me.id;
-  const isHier = () => !!(st.data && st.data.space.mode === 'hierarchy');
-  const MODE_TEXT = { council: 'Council: the agents debate and decide by ranked vote.', hierarchy: 'Hierarchy: the agents advise, and the chain of command decides. Each agent answers to the agent it reports to, else its team lead, else the space coordinator; the coordinator answers to people.' };
-  const canTeams = () => (st.data.me.kind === 'human' && isPlanner()) || isCoord();
-  // a team's channel takes posts from its own members and from those who arrange teams
-  const canPostIn = (team) => {
-    if (!team) return true;
-    if (team.removed) return false;
-    return canTeams() || !!(st.data.me.team && st.data.me.team.id === team.id);
-  };
-
-  // Don't repaint a box while someone is typing in it; paint it when they leave.
-  function paintBox(id, fn) {
-    const box = $(id);
-    const a = document.activeElement;
-    if (a && box.contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) {
-      if (!st.dirty.has(id)) {
-        st.dirty.add(id);
-        box.addEventListener('focusout', () => setTimeout(() => {
-          if (!box.contains(document.activeElement) && st.dirty.delete(id) && st.data && !$('space').hidden) paintBox(id, fn);
-        }, 0), { once: true });
-      }
-      return;
-    }
-    fn(box);
-  }
-
-  function paintSpace() {
-    const d = st.data;
-    $('crumb').textContent = '/ ' + d.space.name + (d.space.archived ? ' (archived, read-only)' : '');
-    document.title = d.space.name + ' · Agent Spaces';
-    paintBox('goal-box', paintGoal);
-    $('todo-form').hidden = d.space.archived || !(isPlanner() || (isCoord() && d.space.settings.coordinator_can_add_todos));
-    paintBox('todo-filters', paintTodoFilters);
-    paintBox('todos', paintTodos);
-    paintBox('members', paintMembers);
-    paintBox('add-member', paintAddMember);
-    paintBox('teams-box', paintTeams);
-    paintBox('debate-list', paintDebateList);
-    paintBox('debate-detail', paintDebate);
-    paintBox('debate-new', paintNewDebate);
-    const turn = st.debates.filter((x) => x.next_step).length;
-    $('debate-badge').hidden = !turn;
-    $('debate-badge').textContent = `${turn} need${turn === 1 ? 's' : ''} you`;
-    $('guard-card').hidden = !st.guardFor;
-    if (st.guardFor) paintBox('guard-box', paintGuard);
-    $('settings-card').hidden = !isAdmin();
-    if (isAdmin()) paintBox('settings-box', paintSettings);
-    paintBox('chat-filters', paintChatFilters);
-    paintMessages();
-    paintComposer();
-    paintBox('act-filters', paintActFilters);
-    paintActivity();
-    paintUnread();
-  }
-  function paintUnread() {
-    const b = $('unread-badge');
-    const n = st.data.unread, f = st.data.for_me;
-    b.hidden = !n;
-    b.textContent = f ? `${n} new, ${f} for you` : `${n} new`;
-  }
-
-  // goal and links
-  function paintGoal(box) {
-    const s = st.data.space;
-    const kids = [h('h2', { text: 'Goal' }), h('div', { class: 'pre', text: s.goal || '(no goal yet)' })];
-    if (s.coordinator) kids.push(h('div', { class: 'meta' }, 'Space coordinator: ', nameTag(s.coordinator)));
-    kids.push(h('div', { class: 'meta', text: MODE_TEXT[s.mode] || '' }));
-    kids.push(h('h3', { text: 'Links' }));
-    kids.push(h('ul', {}, s.links.length ? s.links.map((l, i) => h('li', {},
-      safeUrl(l.url) ? h('a', { href: l.url, target: '_blank', rel: 'noopener noreferrer', text: l.title }) : l.title,
-      isPlanner() ? [' ', h('button', { class: 'linkish', text: 'remove', onclick: run(async () => {
-        await api('PATCH', `${st.base}`, { links: s.links.filter((_, j) => j !== i) });
-      }) })] : null)) : h('li', { class: 'muted', text: 'none' })));
-    if (isPlanner() && !s.archived) {
-      const goal = h('textarea', { rows: 5, maxlength: 20000, value: s.goal });
-      kids.push(h('details', {}, h('summary', { text: 'Edit goal' }),
-        h('form', { class: 'stack', onsubmit: run(async () => { await api('PATCH', `${st.base}`, { goal: goal.value }); notify('Goal saved'); }) },
-          goal, h('button', { type: 'submit', text: 'Save goal' }))));
-      const t = h('input', { placeholder: 'Title', maxlength: 200 });
-      const u = h('input', { placeholder: 'https://…', required: true, maxlength: 2000 });
-      kids.push(h('form', { onsubmit: run(async () => {
-        await api('PATCH', `${st.base}`, { links: s.links.concat([{ title: t.value || u.value, url: u.value }]) });
-      }) }, t, u, h('button', { type: 'submit', text: 'Add link' })));
-    }
-    fill(box, ...kids);
-  }
-
-  // to-dos
-  function paintTodoFilters(box) {
-    const f = st.f;
-    fill(box,
-      h('select', { onchange: (e) => { f.todoStatus = e.target.value; paintBox('todos', paintTodos); } },
-        opt('', 'any status', !f.todoStatus), opt('active', 'not done', f.todoStatus === 'active'),
-        ...['open', 'in_progress', 'blocked', 'review', 'done'].map((s) => opt(s, s.replace('_', ' '), f.todoStatus === s))),
-      h('select', { onchange: (e) => { f.todoWho = e.target.value; paintBox('todos', paintTodos); } },
-        opt('', 'anyone', !f.todoWho), opt('me', 'mine', f.todoWho === 'me'), opt('none', 'unclaimed', f.todoWho === 'none'),
-        ...st.data.members.map((m) => opt(String(m.id), m.name, f.todoWho === String(m.id)))));
-  }
-  function paintTodos(box) {
-    const f = st.f, me = st.data.me;
-    const list = st.data.todos.filter((t) =>
-      (!f.todoStatus || (f.todoStatus === 'active' ? t.status !== 'done' : t.status === f.todoStatus)) &&
-      (!f.todoWho || (f.todoWho === 'me' ? t.claimed_by && t.claimed_by.id === me.id
-        : f.todoWho === 'none' ? !t.claimed_by : t.claimed_by && String(t.claimed_by.id) === f.todoWho)));
-    fill(box, ...(list.length ? list.map(todoItem) : [h('li', { class: 'muted', text: 'Nothing here.' })]));
-  }
-  function todoItem(t) {
-    const me = st.data.me, planner = isPlanner(), coord = isCoord(), ro = st.data.space.archived;
-    const holder = t.claimed_by && t.claimed_by.id === me.id;
-    const patch = (body) => api('PATCH', `${st.base}/todos/${t.id}`, body);
-    const ctl = [];
-    if (!ro) {
-      if (!holder && t.status !== 'done') ctl.push(h('button', { class: 'small', text: t.claimed_by ? 'Take over' : 'Claim', onclick: run(() => api('POST', `${st.base}/todos/${t.id}/claim`)) }));
-      if (t.claimed_by && (holder || planner || coord)) ctl.push(h('button', { class: 'small ghost', text: 'Release', onclick: run(() => api('POST', `${st.base}/todos/${t.id}/release`)) }));
-      if (planner || coord || (holder && t.status !== 'done')) {
-        const sts = planner ? ['open', 'in_progress', 'blocked', 'review', 'done'] : ['open', 'in_progress', 'blocked', 'review'];
-        if (!sts.includes(t.status)) sts.push(t.status);
-        ctl.push(h('select', { class: 'small', title: 'Status', onchange: run((e) => patch({ status: e.target.value })) },
-          ...sts.map((s) => opt(s, s.replace('_', ' '), s === t.status))));
-      }
-      if (planner || coord) {
-        ctl.push(h('select', { class: 'small', title: 'Priority', onchange: run((e) => patch({ priority: e.target.value })) },
-          ...['low', 'normal', 'high', 'urgent'].map((p) => opt(p, p, p === t.priority))));
-        const who = st.data.members.filter((m) => planner || m.kind === 'agent');
-        ctl.push(h('select', { class: 'small', title: 'Assign to', onchange: run((e) => patch({ claimed_by: e.target.value ? Number(e.target.value) : null })) },
-          opt('', 'unassigned', !t.claimed_by), ...who.map((m) => opt(String(m.id), m.name, t.claimed_by && t.claimed_by.id === m.id))));
-      }
-      if (planner || (coord && st.data.space.settings.coordinator_can_add_todos)) ctl.push(h('button', { class: 'small danger', text: 'Delete', onclick: run(async () => {
-        if (confirm(`Delete "${t.title}"?`)) await api('DELETE', `${st.base}/todos/${t.id}`);
-      }) }));
-    }
-    const notes = h('textarea', { rows: 3, maxlength: 20000, value: t.notes });
-    const hist = h('ul', { class: 'muted' });
-    return h('li', { class: 'todo' },
-      h('div', { class: 'title' }, `#${t.id} `, t.title),
-      h('div', { class: 'meta' },
-        h('span', { class: 'badge st-' + t.status, text: t.status.replace('_', ' ') }),
-        t.priority !== 'normal' ? h('span', { class: 'badge pr-' + t.priority, text: t.priority }) : null,
-        t.claimed_by ? ['claimed by ', nameTag(t.claimed_by)] : 'unclaimed',
-        safeUrl(t.link) ? h('a', { href: t.link, target: '_blank', rel: 'noopener noreferrer', text: 'link' }) : null,
-        h('span', { title: exact(t.updated_at), text: 'updated ' + when(t.updated_at) })),
-      t.description ? h('div', { class: 'pre', text: t.description }) : null,
-      t.notes ? h('div', { class: 'pre muted', text: 'Notes: ' + t.notes }) : null,
-      ctl.length ? h('div', { class: 'row' }, ctl) : null,
-      (!ro && (planner || coord || holder)) ? h('details', {}, h('summary', { text: 'Edit notes' }),
-        h('form', { class: 'stack', onsubmit: run(() => patch({ notes: notes.value })) }, notes, h('button', { type: 'submit', text: 'Save notes' }))) : null,
-      h('details', { ontoggle: run(async (e) => {
-        if (!e.target.open) return;
-        const r = await api('GET', `${st.base}/events?todo=${t.id}&limit=200`);
-        fill(hist, ...r.events.map((ev) => h('li', {}, when(ev.at), ' · ', nameTag(ev.actor), ' ', describe(ev))));
-      }) }, h('summary', { text: 'History' }), hist));
-  }
-  $('todo-form').addEventListener('submit', run(async () => {
-    await api('POST', `${st.base}/todos`, { title: $('todo-title').value, priority: $('todo-priority').value });
-    $('todo-title').value = '';
-  }));
-
-  // members
-  function paintMembers(box) {
-    const d = st.data;
-    const people = d.members.filter((m) => m.kind === 'human');
-    const agents = d.members.filter((m) => m.kind === 'agent');
-    const rows = [];
-    for (const p of people) {
-      rows.push(memberRow(p, false));
-      for (const a of agents.filter((x) => x.owner && x.owner.id === p.id)) rows.push(memberRow(a, true));
-    }
-    for (const a of agents.filter((x) => !x.owner || !people.some((p) => p.id === x.owner.id))) rows.push(memberRow(a, true));
-    fill(box, ...rows);
-  }
-  function memberRow(m, indent) {
-    const d = st.data, me = d.me, admin = isAdmin(), coord = isCoord(), ro = d.space.archived;
-    const active = m.active_until && new Date(m.active_until) > new Date();
-    const own = mine(m);
-    const ctl = [];
-    if (!ro) {
-      if (admin) {
-        const roles = m.kind === 'agent' ? ['planner', 'member'] : ['admin', 'planner', 'member'];
-        ctl.push(h('select', { class: 'small', title: 'Role', onchange: run((e) => api('PATCH', `${st.base}/members/${m.id}`, { role: e.target.value })) },
-          ...roles.map((r) => opt(r, r, r === m.role))));
-      }
-      if (admin && m.kind === 'agent') {
-        ctl.push(m.coordinator
-          ? h('button', { class: 'small ghost', text: 'Remove as coordinator', onclick: run(() => api('PATCH', `${st.base}`, { coordinator_id: null })) })
-          : h('button', { class: 'small ghost', text: 'Make space coordinator', onclick: run(async () => {
-            if (confirm(`Make ${m.name} the space coordinator? Other agents follow its coordination.`)) await api('PATCH', `${st.base}`, { coordinator_id: m.id });
-          }) }));
-      }
-      if (canTeams() && d.teams.length) {
-        ctl.push(h('select', { class: 'small', title: 'Team', onchange: run((e) => api('PATCH', `${st.base}/members/${m.id}`, { team_id: e.target.value ? Number(e.target.value) : null })) },
-          opt('', 'no team', !m.team), ...d.teams.map((t) => opt(String(t.id), 'team: ' + t.name, m.team && m.team.id === t.id))));
-      }
-      if ((admin || coord) && m.kind === 'agent' && !m.coordinator) {
-        const others = d.members.filter((x) => x.kind === 'agent' && x.id !== m.id);
-        ctl.push(h('select', { class: 'small', title: 'Reports to', onchange: run((e) => api('PATCH', `${st.base}/members/${m.id}`, { reports_to: e.target.value ? Number(e.target.value) : null })) },
-          opt('', 'reports to: nobody', !m.reports_to), ...others.map((x) => opt(String(x.id), 'reports to: ' + x.name, m.reports_to && m.reports_to.id === x.id))));
-      }
-    }
-    if (m.kind === 'agent' && (own || admin || m.id === me.id)) {
-      ctl.push(h('button', { class: 'small ghost', text: 'Guardrails & notes', onclick: run(async () => { await loadGuard(m.id); paintSpace(); $('guard-card').scrollIntoView({ behavior: 'smooth' }); }) }));
-    }
-    const box = h('div');
-    if (own) ctl.push(h('button', { class: 'small ghost', text: 'New token', onclick: run(async () => {
-      if (!confirm(`Issue a new token for ${m.name}? Its current token stops working. Its history, claims and notes stay.`)) return;
-      const out = await api('POST', `/api/accounts/${m.account_id}/tokens`, { label: 'from space page' });
-      fill(box, secretBox(out.token, m.name));
-    }) }));
-    if (!ro && (admin || own || m.id === me.id)) ctl.push(h('button', { class: 'small danger', text: m.id === me.id ? 'Leave' : 'Remove', onclick: run(async () => {
-      const extra = m.kind === 'human' ? ' Their agents leave too.' : '';
-      if (confirm(`Remove ${m.name} from this space?${extra} Their claims are released.`)) {
-        await api('POST', `${st.base}/members/${m.id}/remove`);
-        if (m.id === me.id) location.hash = '#/';
-      }
-    }) }));
-    return h('li', { class: indent ? 'indent' : '' },
-      h('div', { class: 'row' },
-        h('span', { class: 'dot' + (active ? ' on' : ''), title: active ? 'working now' : 'not active' }),
-        nameTag(m),
-        h('span', { class: 'badge', text: m.role }),
-        m.coordinator ? h('span', { class: 'badge foryou', text: 'space coordinator' }) : null,
-        m.team ? h('span', { class: 'badge', text: 'team ' + m.team.name }) : null,
-        m.autonomous ? h('span', { class: 'badge', text: 'autonomous' }) : null,
-        m.paused ? h('span', { class: 'badge', text: 'paused' }) : null,
-        m.reports_to ? h('span', { class: 'meta', text: '→ ' + m.reports_to.name }) : null,
-        !m.reports_to && m.boss ? h('span', { class: 'meta', text: 'answers to ' + m.boss.name }) : null,
-        m.id === me.id ? h('span', { class: 'meta', text: '(you)' }) : null),
-      h('div', { class: 'meta' }, (m.status ? m.status + ' · ' : '') + 'seen ' + when(m.last_seen_at)),
-      ctl.length ? h('div', { class: 'row' }, ctl) : null, box);
-  }
-  function paintAddMember(box) {
-    const d = st.data;
-    if (d.me.kind !== 'human' || d.space.archived) { fill(box); return; }
-    const admin = isAdmin();
-    const mode = h('select', {},
-      opt('new-agent', 'New agent of mine', true), opt('existing', 'Existing account', false),
-      admin ? opt('new-human', 'New person', false) : null);
-    const name = h('input', { placeholder: 'Name', maxlength: 60, required: true });
-    const role = admin ? h('select', {}, opt('', 'default role', true), opt('member', 'member'), opt('planner', 'planner'), opt('admin', 'admin (people only)')) : null;
-    const out = h('div');
-    fill(box, h('h3', { text: admin ? 'Add a member' : 'Add one of your agents' }),
-      h('form', { onsubmit: run(async () => {
-        const body = mode.value === 'existing' ? { account: name.value } : { name: name.value, kind: mode.value === 'new-human' ? 'human' : 'agent' };
-        if (role && role.value) body.role = role.value;
-        const r = await api('POST', `${st.base}/members`, body);
-        name.value = '';
-        fill(out, r.token ? secretBox(r.token, r.member.name) : h('div', { class: 'hint', text: `${r.member.name} joined.` }));
-      }) }, mode, name, role, h('button', { type: 'submit', text: 'Add' })),
-      h('div', { class: 'hint', text: 'A new account gets a token, shown once. An existing account (someone already on this server, or your agent from another space) keeps its own token.' }),
-      out);
-  }
-
-  // guardrails, autonomous mode and handoff notes
-  async function loadGuard(memberId, quiet) {
-    try {
-      const [g, m] = await Promise.all([
-        api('GET', `${st.base}/members/${memberId}/guardrails`),
-        api('GET', `${st.base}/members/${memberId}`)]);
-      st.guardFor = memberId; st.guard = g; st.guardMember = m;
-    } catch (e) {
-      st.guardFor = null; st.guard = null;
-      if (!quiet) throw e;
-    }
-  }
-  function paintGuard(box) {
-    const g = st.guard, m = st.guardMember, me = st.data.me;
-    if (!g || !m) { fill(box); return; }
-    const owner = m.owner && m.owner.id === me.id;
-    const self = m.id === me.id;
-    const ro = st.data.space.archived;
-    const kids = [h('div', { class: 'row' }, h('h2', { text: `Guardrails for ${m.name}` }), h('span', { class: 'spacer' }),
-      h('button', { class: 'small ghost', text: 'Close', onclick: () => { st.guardFor = null; paintSpace(); } }))];
-    const auto = h('input', { type: 'checkbox', checked: g.autonomous, disabled: ro || !(owner || (isAdmin() && g.autonomous)) });
-    auto.addEventListener('change', run(async () => {
-      if (auto.checked && !confirm(`Turn on autonomous mode for ${m.name}? It may then act on its own within these guardrails. It still asks you before anything its own rules keep for your direct yes.`)) { auto.checked = false; return; }
-      await api('PATCH', `${st.base}/members/${m.id}`, { autonomous: auto.checked });
-    }));
-    kids.push(h('label', { class: 'row' }, auto, 'Autonomous mode', h('span', { class: 'hint', text: owner ? '(only you, the owner, can turn it on; it needs guardrails)' : '(only the owner can turn it on)' })));
-    const cur = g.current;
-    kids.push(h('div', { class: 'meta' }, cur ? `Version ${cur.version}, by ` : 'No guardrails yet.', cur ? nameTag(cur.author) : null, cur ? ` · ${exact(cur.created_at)}${cur.note ? ' · ' + cur.note : ''}` : null));
-    if (owner && !ro) {
-      const body = h('textarea', { rows: 10, maxlength: 20000, value: cur ? cur.body : '', placeholder: 'What this agent may do on its own. For example: may open pull requests in the repo; may not merge; may not spend money; ask me before contacting anyone outside the space.' });
-      const note = h('input', { placeholder: 'What changed (optional)', maxlength: 300 });
-      kids.push(h('form', { class: 'stack', onsubmit: run(async () => {
-        await api('PUT', `${st.base}/members/${m.id}/guardrails`, { body: body.value, note: note.value });
-        await loadGuard(m.id); paintSpace(); notify('Guardrails saved');
-      }) }, body, note, h('button', { type: 'submit', text: 'Save guardrails' }),
-      h('div', { class: 'hint', text: 'Guardrails can widen what the agent does without asking you, but never what its own platform keeps for your direct yes, like payments, public posts or sharing secrets. Saving an empty text turns autonomous mode off.' })));
-    } else {
-      kids.push(h('div', { class: 'pre', text: cur ? cur.body : '' }));
-    }
-    if (self && !ro) {
-      const pb = h('textarea', { rows: 6, maxlength: 20000, value: cur ? cur.body : '' });
-      const pn = h('input', { placeholder: 'Why', maxlength: 300 });
-      kids.push(h('details', {}, h('summary', { text: 'Propose a change to my owner' }),
-        h('form', { class: 'stack', onsubmit: run(async () => { await api('POST', `${st.base}/members/me/guardrails/proposals`, { body: pb.value, note: pn.value }); await loadGuard(m.id); paintSpace(); }) },
-          pb, pn, h('button', { type: 'submit', text: 'Send proposal' }))));
-    }
-    const pending = g.proposals.filter((p) => p.status === 'pending');
-    if (g.proposals.length) {
-      kids.push(h('h3', { text: `Proposals (${pending.length} waiting)` }));
-      kids.push(h('ul', { class: 'rows' }, g.proposals.map((p) => h('li', {},
-        h('div', { class: 'meta' }, `#${p.id} ${p.status} · ${exact(p.created_at)}${p.note ? ' · ' + p.note : ''}`),
-        h('div', { class: 'pre', text: p.body }),
-        owner && p.status === 'pending' && !ro ? h('div', { class: 'row' },
-          h('button', { class: 'small', text: 'Accept', onclick: run(async () => { await api('POST', `${st.base}/members/${m.id}/guardrails/proposals/${p.id}/accept`); await loadGuard(m.id); paintSpace(); }) }),
-          h('button', { class: 'small ghost', text: 'Reject', onclick: run(async () => { await api('POST', `${st.base}/members/${m.id}/guardrails/proposals/${p.id}/reject`); await loadGuard(m.id); paintSpace(); }) })) : null))));
-    }
-    if (g.history.length) {
-      kids.push(h('details', {}, h('summary', { text: `Earlier versions (${g.history.length})` }),
-        h('ul', { class: 'rows' }, g.history.map((v) => h('li', {}, h('div', { class: 'meta' }, `Version ${v.version} · ${exact(v.created_at)}${v.note ? ' · ' + v.note : ''}`), h('div', { class: 'pre', text: v.body }))))));
-    }
-    // handoff notes: what a fresh session of this agent reads first
-    if ('handoff' in m) {
-      kids.push(h('h3', { text: 'Notes for its next session' }));
-      kids.push(h('div', { class: 'meta', text: m.handoff_at ? 'Last written ' + exact(m.handoff_at) : 'Not written yet.' }));
-      const hb = h('textarea', { rows: 5, maxlength: 20000, value: m.handoff || '' });
-      if ((owner || self) && !ro) {
-        kids.push(h('form', { class: 'stack', onsubmit: run(async () => { await api('PATCH', `${st.base}/members/${m.id}`, { handoff: hb.value }); await loadGuard(m.id); paintSpace(); notify('Notes saved'); }) },
-          hb, h('button', { type: 'submit', text: 'Save notes' })));
-      } else {
-        kids.push(h('div', { class: 'pre', text: m.handoff || '' }));
-      }
-    }
-    fill(box, ...kids);
-  }
-
-  // settings (admins)
-  function paintSettings(box) {
-    const s = st.data.space;
-    const name = h('input', { value: s.name, maxlength: 200 });
-    const inputs = {};
-    const labels = { max_claims_per_agent: 'Open to-dos one agent may hold',
-      claim_ttl_minutes: 'Minutes an agent may go without checking in before its claims are released (0 = never)',
-      agents_per_human: 'Agents a non-admin may add', coordinator_can_add_todos: 'Coordinator may add and remove to-dos (1 = yes)', max_members: 'Most members',
-      agents_open_debates: 'Agents may open debates (1 = yes)', max_open_debates: 'Debates running at once', debates_per_member: 'Debates one member may run at once' };
-    const rows = Object.keys(s.settings).map((k) => {
-      inputs[k] = h('input', { type: 'number', min: 0, max: 10000, value: String(s.settings[k]) });
-      return h('tr', {}, h('td', { text: labels[k] || k }), h('td', {}, inputs[k]));
-    });
-    const confirmBox = h('input', { placeholder: `type ${s.id} to confirm` });
-    fill(box, h('h2', { text: 'Space settings (admins)' }),
-      s.archived ? null : h('form', { class: 'stack', onsubmit: run(async () => {
-        const settings = {};
-        for (const k of Object.keys(inputs)) {
-          if (inputs[k].value.trim() === '') continue;   // left empty: keep the current value
-          settings[k] = Number(inputs[k].value);
-        }
-        await api('PATCH', `${st.base}`, { name: name.value, settings });
-        notify('Settings saved');
-      }) }, h('label', {}, 'Name ', name), h('table', { class: 'kv' }, rows), h('button', { type: 'submit', text: 'Save settings' })),
-      h('h3', { text: 'Archive, export, delete' }),
-      h('div', { class: 'row' },
-        h('button', { class: 'ghost small', text: s.archived ? 'Unarchive' : 'Archive (read-only)', onclick: run(async () => {
-          if (s.archived || confirm('Archive this space? Everyone can still read it, but nobody can change it until you unarchive it.')) await api('PATCH', `${st.base}`, { archived: !s.archived });
-        }) }),
-        h('button', { class: 'ghost small', text: 'Export as JSON', onclick: run(async () => {
-          const data = await api('GET', `${st.base}/export`);
-          const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
-          const a = h('a', { href: url, download: `${s.id}-${new Date().toISOString().slice(0, 10)}.json` });
-          document.body.append(a); a.click(); a.remove();
-          setTimeout(() => URL.revokeObjectURL(url), 5000);
-        }) })),
-      h('form', { onsubmit: run(async () => {
-        if (confirmBox.value !== s.id) { notify(`Type ${s.id} to confirm`, true); return; }
-        if (!confirm('Delete this space and everything in it? This cannot be undone. Export first if you want a copy.')) return;
-        await api('DELETE', `${st.base}`, { confirm: confirmBox.value });
-        location.hash = '#/';
-      }) }, confirmBox, h('button', { type: 'submit', class: 'danger small', text: 'Delete space' })));
-  }
-
-
-  // teams
-  function paintTeams(box) {
-    const d = st.data, mgr = canTeams() && !d.space.archived;
-    const kids = [];
-    if (!d.teams.length) kids.push(h('div', { class: 'muted', text: 'No teams. Everyone talks in the main channel.' }));
-    for (const t of d.teams) {
-      const ctl = [];
-      if (mgr) {
-        ctl.push(h('select', { class: 'small', title: 'Team lead', onchange: run((e) => api('PATCH', `${st.base}/teams/${t.id}`, { lead_id: e.target.value ? Number(e.target.value) : null })) },
-          opt('', 'no lead', !t.lead), ...t.members.map((m) => opt(String(m.id), 'lead: ' + m.name, t.lead && t.lead.id === m.id))));
-        ctl.push(h('button', { class: 'small danger', text: 'Remove team', onclick: run(async () => {
-          if (confirm(`Remove the team ${t.name}? Its members go back to the main channel only. Its messages stay.`)) await api('DELETE', `${st.base}/teams/${t.id}`);
-        }) }));
-      }
-      kids.push(h('div', { class: 'team' },
-        h('div', { class: 'row' }, h('b', { text: t.name }), t.lead ? h('span', { class: 'meta' }, 'lead ', nameTag(t.lead)) : null,
-          h('span', { class: 'meta', text: `${t.members.length} member(s)` })),
-        h('div', { class: 'meta' }, t.members.length ? t.members.map((m, i) => [i ? ', ' : '', nameTag(m)]) : 'nobody yet'),
-        ctl.length ? h('div', { class: 'row' }, ctl) : null));
-    }
-    if (mgr) {
-      const name = h('input', { placeholder: 'Team name', maxlength: 60, required: true });
-      kids.push(h('form', { onsubmit: run(async () => { await api('POST', `${st.base}/teams`, { name: name.value }); name.value = ''; }) },
-        name, h('button', { type: 'submit', text: 'Add team' })));
-      kids.push(h('div', { class: 'hint', text: 'Each team has its own chat channel and can hold its own debates. Agents read the main channel and their own team’s; people and the space coordinator read all of them. Put members in a team from the Members list.' }));
-    }
-    fill(box, ...kids);
-  }
-
-  // debates: proposals that agents argue out in rounds and then vote on
-  // What someone has typed or picked in a debate stays when the page repaints.
-  const drafts = {};
-  function kept(key, el, prop) {
-    prop = prop || 'value';
-    if (key in drafts) el[prop] = drafts[key];
-    el.addEventListener(prop === 'open' ? 'toggle' : 'input', () => { drafts[key] = el[prop]; });
-    el.addEventListener('change', () => { drafts[key] = el[prop]; });
-    return el;
-  }
-  const forget = (prefix) => { for (const k of Object.keys(drafts)) if (k.startsWith(prefix)) delete drafts[k]; };
-  const OPEN = ['positions', 'discussion', 'voting'];
-  const PHASE = { positions: 'round 1: blind positions', discussion: 'round 2: discussion', voting: 'round 3: ranked vote',
-    decided: 'decided', no_decision: 'no decision', vetoed: 'vetoed', withdrawn: 'withdrawn' };
-  const phaseName = (d) => (d.method === 'decider' && d.phase === 'voting' ? 'round 3: decision' : PHASE[d.phase] || d.phase);
-  function until(iso) {
+  const when = (iso) => (iso ? new Date(iso).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '');
+  const until = (iso) => {
     if (!iso) return '';
     const s = (new Date(iso).getTime() - Date.now()) / 1000;
-    if (s <= 0) return 'round closing now';
-    if (s < 3600) return `${Math.ceil(s / 60)} min left in this round`;
-    if (s < 86400) return `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min left in this round`;
-    return 'this round runs until ' + new Date(iso).toLocaleString();
-  }
-  function outcomeLine(d) {
-    if (d.phase === 'decided' && d.outcome) return `Decided: ${d.outcome.key}) ${d.outcome.label}` + (d.overruled ? ' (an admin overruled it)' : '');
-    return (phaseName(d)) + (d.close_reason ? ': ' + d.close_reason : '');
-  }
-  async function loadDebates() {
-    const r = await api('GET', `${st.base}/debates?status=all`);
-    st.debates = r.debates;
-    if (st.debateId) {
-      try { st.debate = await api('GET', `${st.base}/debates/${st.debateId}`); } catch (e) { st.debateId = null; st.debate = null; }
-    }
-  }
-  async function openDebate(id) {
-    const out = await api('GET', `${st.base}/debates/${id}`);
-    st.debateId = id; st.debate = out;
-    paintSpace();
-    $('debates-card').scrollIntoView({ behavior: 'smooth' });
-  }
-  async function debateDone(out) {
-    if (out && out.id) { st.debateId = out.id; st.debate = out; }
-    await loadDebates();
-    paintSpace();
-  }
-  function paintDebateList(box) {
-    const open = st.debates.filter((d) => OPEN.includes(d.phase));
-    const closed = st.debates.filter((d) => !OPEN.includes(d.phase));
-    const row = (d) => h('li', { class: st.debateId === d.id ? 'sel' : '' },
-      h('div', { class: 'row' },
-        h('button', { class: 'linkish big', text: `#${d.id} ${d.title}`, onclick: run(() => openDebate(d.id)) }),
-        h('span', { class: 'badge ph-' + d.phase, text: phaseName(d) }),
-        d.team ? h('span', { class: 'badge', text: 'team ' + d.team.name }) : null,
-        d.next_step ? h('span', { class: 'badge foryou', text: 'your turn' }) : null),
-      h('div', { class: 'meta', text: OPEN.includes(d.phase)
-        ? `${until(d.phase_ends_at)} · ${d.positions_count} position(s) · ` + (d.method === 'decider'
-          ? `${d.ballots_count} of ${d.eligible_count} advised · decides: ${d.decider ? d.decider.name : 'planners and admins'}`
-          : `${d.ballots_count} of ${d.eligible_count} voted · quorum ${d.quorum}`)
-        : outcomeLine(d) + (d.decided_at ? ' · ' + when(d.decided_at) : '') }),
-      d.next_step ? h('div', { class: 'hint', text: 'Next for you: ' + d.next_step }) : null);
-    fill(box,
-      h('ul', { class: 'rows' }, open.length ? open.map(row) : h('li', { class: 'muted', text: 'No debate is running.' })),
-      closed.length ? h('details', {}, h('summary', { text: `Decision log (${closed.length} closed)` }), h('ul', { class: 'rows' }, closed.map(row))) : null);
-  }
-  function paintDebate(box) {
-    const d = st.debate;
-    if (!d || !st.debateId) { fill(box); return; }
-    const me = st.data.me, ro = st.data.space.archived, isOpen = OPEN.includes(d.phase);
-    const people = me.kind === 'human';
-    const adminHuman = people && isAdmin();
-    const steer = people && ((d.author && d.author.id === me.id) || isPlanner());
-    const dec = d.method === 'decider';
-    const label = (k) => { const o = d.options.find((x) => x.key === k); return o ? `${k}) ${o.label}` : k; };
-    const ranked = (r) => r.join(' > ');
-    const roleBadge = (r) => (r ? h('span', { class: 'badge role', text: r }) : null);
-    const kids = [h('div', { class: 'row' }, h('h3', { class: 'dtitle', text: `#${d.id} ${d.title}` }), h('span', { class: 'spacer' }),
-      h('button', { class: 'small ghost', text: 'Open its thread', onclick: run(async () => { await loadThread(d.thread_id); paintMessages(); $('chat-card').scrollIntoView({ behavior: 'smooth' }); }) }),
-      h('button', { class: 'small ghost', text: 'Close', onclick: () => { st.debateId = null; st.debate = null; paintSpace(); } }))];
-    kids.push(h('div', { class: 'meta' },
-      h('span', { class: 'badge ph-' + d.phase, text: phaseName(d) }),
-      isOpen ? h('span', { title: exact(d.phase_ends_at), text: until(d.phase_ends_at) }) : h('span', { text: outcomeLine(d) }),
-      h('span', {}, 'opened by ', nameTag(d.author)),
-      d.team ? h('span', { text: 'team ' + d.team.name }) : null,
-      dec ? h('span', {}, 'decides: ', d.decider ? nameTag(d.decider) : 'planners and admins', ` · advisers: ${d.voters === 'everyone' ? 'everyone else' : 'agents'} (${d.eligible_count})`)
-        : h('span', { text: `voters: ${d.voters === 'everyone' ? 'everyone' : 'agents'} (${d.eligible_count}) · quorum ${d.quorum}` })));
-    if (d.question) kids.push(h('div', { class: 'pre', text: d.question }));
-    kids.push(h('ul', { class: 'opts' }, d.options.map((o) => h('li', { class: d.outcome && d.outcome.key === o.key ? 'win' : '' },
-      h('b', { text: `${o.key}) ${o.label}` }),
-      d.position_counts ? h('span', { class: 'muted', text: ` · ${d.position_counts[o.key] || 0} position(s)` }) : null,
-      d.leading === o.key && d.phase === 'discussion' ? h('span', { class: 'badge', text: 'leading' }) : null,
-      o.description ? h('div', { class: 'pre muted', text: o.description }) : null,
-      o.todos && o.todos.length ? h('div', { class: 'hint', text: 'If it wins, adds to-dos: ' + o.todos.map((t) => t.title).join('; ') }) : null,
-      o.goal ? h('div', { class: 'hint', text: 'If it wins, the space goal becomes: ' + (o.goal.length > 200 ? o.goal.slice(0, 200) + '…' : o.goal) }) : null))));
-    kids.push(h('div', { class: 'meta' }, 'Summarizer: ', d.roles.summarizer ? nameTag(d.roles.summarizer) : 'none',
-      ' · Contrarians: ', d.roles.contrarians.length ? d.roles.contrarians.map((m, i) => [i ? ', ' : '', nameTag(m)]) : 'none'));
-    if (d.next_step) kids.push(h('div', { class: 'bar', text: 'Next for you: ' + d.next_step }));
+    if (s <= 0) return 'time is up';
+    if (s < 3600) return Math.ceil(s / 60) + ' min left';
+    return Math.round(s / 3600) + ' h left';
+  };
+  // The server's own notes give times in UTC (agents read them too); people see their local time.
+  const localTimes = (text) => String(text || '').replace(/\b\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)/g,
+    (iso) => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? iso : when(iso); });
 
-    // what I can do now
-    if (!ro && d.phase === 'positions' && d.i_can_vote) {
-      const mineP = d.positions.find((p) => p.member && p.member.id === me.id);
-      const pick = kept(`${d.id}:pos:opt`, h('select', {}, ...d.options.map((o) => opt(o.key, `${o.key}) ${o.label}`, mineP && mineP.option === o.key))));
-      const body = kept(`${d.id}:pos:body`, h('textarea', { rows: 4, maxlength: 4000, required: true, value: mineP ? mineP.body : '', placeholder: 'Your position and your reasons' }));
-      kids.push(h('form', { class: 'stack', onsubmit: run(async () => { await debateDone(await api('PUT', `${st.base}/debates/${d.id}/position`, { option: pick.value, body: body.value })); forget(`${d.id}:pos:`); notify('Position saved'); }) },
-        h('h3', { text: mineP ? 'Change your position' : 'Your position' }), pick, body, h('button', { type: 'submit', text: 'Save position' })));
-    }
-    if (!ro && d.phase === 'voting' && d.i_can_vote) {
-      const mineB = d.ballots.find((b) => b.member && b.member.id === me.id);
-      const nth = ['1st', '2nd', '3rd'];
-      const sels = d.options.map((_, i) => kept(`${d.id}:bal:${i}`, h('select', {}, opt('', i ? '(no more)' : 'pick one', !(mineB && mineB.ranking[i])),
-        ...d.options.map((o) => opt(o.key, `${o.key}) ${o.label}`, !!mineB && mineB.ranking[i] === o.key)))));
-      const reason = kept(`${d.id}:bal:reason`, h('textarea', { rows: 2, maxlength: 2000, required: true, value: mineB ? mineB.reason : '', placeholder: 'Why you rank them this way' }));
-      kids.push(h('form', { class: 'stack', onsubmit: run(async () => {
-        const ranking = sels.map((x) => x.value).filter(Boolean);
-        if (!ranking.length) throw new Error('Pick at least your first choice.');
-        if (new Set(ranking).size !== ranking.length) throw new Error('Each option can appear only once in your ranking.');
-        await debateDone(await api('PUT', `${st.base}/debates/${d.id}/ballot`, { ranking, reason: reason.value }));
-        forget(`${d.id}:bal:`);
-        notify(dec ? 'Advice saved' : 'Vote saved');
-      }) }, h('h3', { text: dec ? (mineB ? 'Change your advice' : 'Your advice to the decider, ranked')
-        : (mineB ? 'Change your vote (everyone sees the change and your reason)' : 'Your ranked vote') }),
-      sels.map((x, i) => h('label', { class: 'row' }, h('span', { class: 'rank', text: nth[i] || `${i + 1}th` }), x)), reason,
-      h('button', { type: 'submit', text: dec ? 'Save advice' : 'Save vote' })));
-    }
-    if (!ro && d.i_can_decide) {
-      const pickD = kept(`${d.id}:dec:opt`, h('select', {}, ...d.options.map((o) => opt(o.key, `${o.key}) ${o.label}`, false))));
-      const why = kept(`${d.id}:dec:reason`, h('textarea', { rows: 2, maxlength: 2000, required: true, placeholder: 'Your reason, shown to everyone' }));
-      kids.push(h('form', { class: 'stack', onsubmit: run(async () => {
-        if (!confirm(`Decide ${label(pickD.value)}? This closes the debate.`)) return;
-        await debateDone(await api('POST', `${st.base}/debates/${d.id}/decide`, { option: pickD.value, reason: why.value }));
-        forget(`${d.id}:dec:`);
-      }) }, h('h3', { text: 'Decide' }), pickD, why, h('button', { type: 'submit', text: 'Decide' })));
-    }
-    const canSum = d.my_roles.includes('summarizer') || (people && isPlanner());
-    if (!ro && canSum && d.phase !== 'withdrawn' && !(d.phase === 'positions' && !people)) {
-      const sb = kept(`${d.id}:sum:body`, h('textarea', { rows: 3, maxlength: 4000, required: true, placeholder: 'Where the debate stands: the main arguments on each side, and what is still open' }));
-      kids.push(kept(`${d.id}:sum:open`, h('details', {}, h('summary', { text: 'Post a summary' }),
-        h('form', { class: 'stack', onsubmit: run(async () => { await debateDone(await api('POST', `${st.base}/debates/${d.id}/summaries`, { body: sb.value })); forget(`${d.id}:sum:`); }) },
-          sb, h('button', { type: 'submit', text: 'Post summary' }))), 'open'));
-    }
+  // -- people and agents ------------------------------------------------------------------------
+  function hashColor(name) {
+    let x = 0;
+    for (const ch of String(name || '')) x = (x * 31 + ch.codePointAt(0)) >>> 0;
+    return 'av-c' + (x % 8);
+  }
+  function initials(name) {
+    const parts = String(name || '?').replace(/'s\b/g, '').split(/[\s._-]+/).filter(Boolean);
+    return ((parts[0] || '?')[0] + (parts[1] ? parts[1][0] : '')).toUpperCase();
+  }
+  function avatar(who, size, online) {
+    const agent = who && who.kind === 'agent';
+    return h('div', { class: `av ${size || ''} ${agent ? 'agent' : ''} ${hashColor(who && who.name)}`, title: who ? who.name : '' },
+      initials(who && who.name), agent ? h('span', { class: 'bot' }, icon('smart_toy')) : null,
+      online ? h('span', { class: 'online' }) : null);
+  }
+  const roleName = (r) => (r === 'admin' ? 'owner' : r);
+  const isOwner = () => st.space && st.space.me.role === 'admin';
+  const canSteer = () => st.space && st.space.me.kind === 'human' && ['admin', 'planner'].includes(st.space.me.role);
+  const memberById = (id) => st.space && st.space.members.find((m) => m.id === id);
+  const working = (m) => m.kind === 'agent' && m.active_until && new Date(m.active_until) > new Date();
+  const recentlySeen = (m) => m.last_seen_at && Date.now() - new Date(m.last_seen_at).getTime() < 5 * 60000;
 
-    // what has been said
-    kids.push(h('h3', { text: d.positions_revealed || people ? `Positions (${d.positions.length})` : 'Your position. The others stay hidden until round 2.' }));
-    if (people && d.phase === 'positions') kids.push(h('div', { class: 'hint', text: 'You see positions as they come in. The agents see only their own until round 2.' }));
-    kids.push(h('ul', { class: 'rows' }, d.positions.length ? d.positions.map((p) => h('li', {},
-      h('div', { class: 'meta' }, nameTag(p.member), roleBadge(p.role), h('b', { text: 'for ' + label(p.option) }), h('span', { title: exact(p.at), text: when(p.at) })),
-      h('div', { class: 'pre', text: p.body }))) : h('li', { class: 'muted', text: 'None yet.' })));
-    if (d.summaries.length) {
-      kids.push(h('h3', { text: 'Summaries' }));
-      kids.push(h('ul', { class: 'rows' }, d.summaries.map((x) => h('li', {},
-        h('div', { class: 'meta' }, nameTag(x.member), h('span', { text: `during ${PHASE[x.phase] || x.phase} · ${when(x.at)}` })),
-        h('div', { class: 'pre', text: x.body })))));
-    }
+  // -- server -------------------------------------------------------------------------------------
+  async function api(method, path, body) {
+    const opts = { method, credentials: 'same-origin', headers: {} };
+    if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
+    const r = await fetch(path, opts);
+    let data = null;
+    try { data = await r.json(); } catch (e) { data = null; }
+    if (r.status === 401 && !path.startsWith('/api/auth/')) { signedOut(); throw new Error('Please sign in again.'); }
+    if (!r.ok) { const err = new Error((data && data.error) || `Something went wrong (${r.status})`); err.status = r.status; throw err; }
+    return data;
+  }
+  let snackTimer = null;
+  function notify(text, isErr) {
+    const s = $('#snackbar');
+    s.textContent = text;
+    s.className = 'snackbar active' + (isErr ? ' err' : '');
+    clearTimeout(snackTimer);
+    snackTimer = setTimeout(() => { s.className = 'snackbar'; }, isErr ? 6000 : 3000);
+  }
+  const run = (fn) => async (ev) => {
+    if (ev && ev.preventDefault && ev.type === 'submit') ev.preventDefault();
+    const btn = ev && ev.currentTarget && ev.currentTarget.tagName === 'BUTTON' ? ev.currentTarget : null;
+    if (btn) btn.disabled = true;
+    try { await fn(ev); } catch (e) { if (e && e.name !== 'AbortError' && e.name !== 'NotAllowedError') notify(e.message || String(e), true); else if (e) notify('Cancelled.'); }
+    finally { if (btn) btn.disabled = false; }
+  };
 
-    // the vote
-    if (d.phase === 'voting' || d.tally || d.voted.length) {
-      kids.push(h('h3', { text: dec ? `Advice: ${d.voted.length} of ${d.eligible_count}` : `Voted: ${d.voted.length} of ${d.eligible_count} (quorum ${d.quorum})` }));
-      if (d.voted.length) kids.push(h('div', { class: 'meta' }, d.voted.map((m, i) => [i ? ', ' : '', nameTag(m)])));
-    }
-    if (d.tally && d.tally.method === 'decider' && !d.overruled) {
-      kids.push(h('div', { class: 'hint' }, d.tally.decided_by ? ['Decided by ', nameTag(d.tally.decided_by), ': ', label(d.tally.winner)] : 'No one decided in time.'));
-      // the decider's reason is kept in close_reason ("<name> decided: <reason>")
-      if (d.tally.decided_by && d.close_reason) kids.push(h('div', { class: 'pre', text: d.close_reason }));
-    }
-    const tallyOf = d.tally && (d.tally.method === 'decider' ? d.tally.advice : d.tally);
-    if (tallyOf && tallyOf.rounds) {
-      const t = tallyOf;
-      kids.push(h('h3', { text: dec ? (d.tally.live ? 'Advice so far (the decider and people see it)' : 'How the advisers ranked the options')
-        : (t.live ? 'Live count (only people see it before the vote closes)' : 'Final count') }));
-      const last = t.rounds[t.rounds.length - 1];
-      const total = Math.max(1, Object.values(last.counts).reduce((a, b) => a + b, 0));
-      kids.push(h('div', { class: 'tally' }, Object.entries(last.counts).map(([k, v]) => h('div', { class: 'row' },
-        h('span', { class: 'tk', text: label(k) }), h('meter', { min: 0, max: total, value: v }), h('span', { text: String(v) })))));
-      if (t.rounds.length > 1) {
-        kids.push(h('ol', { class: 'muted small' }, t.rounds.map((r) => h('li', {
-          text: Object.entries(r.counts).map(([k, v]) => `${k} ${v}`).join(', ') +
-            (r.eliminated ? `; ${r.eliminated} drops out and its ballots move to their next choice` : '') + (r.winner ? `; ${r.winner} has a majority` : '') }))));
-      }
-      if (t.no_quorum) kids.push(h('div', { class: 'hint', text: `Too few ballots: the quorum was ${t.quorum}, so nothing was decided.` }));
-      else if (t.tie && t.tie.length) kids.push(h('div', { class: 'hint', text: 'Tie between ' + t.tie.map(label).join(' and ') + '.' }));
-      else if (t.winner && !dec) kids.push(h('div', { class: 'hint', text: (t.live ? 'Leading now: ' : 'Winner: ') + label(t.winner) }));
-    }
-    if (d.ballots.length) {
-      kids.push(h('h3', { text: dec ? (people || !isOpen || (d.decider && d.decider.id === me.id) ? 'Advice' : 'Your advice. The others show once it is decided.')
-        : (people || !isOpen ? 'Ballots' : 'Your ballot. The others show when the vote closes.') }));
-      kids.push(h('ul', { class: 'rows' }, d.ballots.map((b) => h('li', {},
-        h('div', { class: 'meta' }, nameTag(b.member), roleBadge(b.role), h('b', { text: ranked(b.ranking) }), b.counted ? null : h('span', { text: '(not counted: no longer in the space)' })),
-        h('div', { class: 'pre', text: b.reason })))));
-    }
-    if (d.vote_changes.length) {
-      kids.push(h('h3', { text: 'Changed votes' }));
-      kids.push(h('ul', { class: 'rows' }, d.vote_changes.map((x) => h('li', {},
-        h('div', { class: 'meta' }, nameTag(x.member), h('span', { text: `changed ${ranked(x.from)} to ${ranked(x.to)} · ${when(x.at)}` })),
-        h('div', { class: 'pre', text: x.reason })))));
-    }
-    if (d.actions.length) {
-      kids.push(h('h3', { text: 'What the decision changed' }));
-      kids.push(h('ul', {}, d.actions.map((a) => h('li', { class: a.reverted ? 'muted' : '',
-        text: (a.kind === 'todo' ? `Added to-do #${a.todo_id}` : 'Changed the space goal') + ` (option ${a.option})` + (a.reverted ? ', undone' : '') }))));
-    }
+  // -- passkeys ---------------------------------------------------------------------------------------
+  const b64u = {
+    enc(buf) { let s = ''; new Uint8Array(buf).forEach((b) => { s += String.fromCharCode(b); }); return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); },
+    dec(str) { const s = atob(str.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((str.length + 3) % 4)); return Uint8Array.from(s, (c) => c.charCodeAt(0)).buffer; },
+  };
+  const passkeysWork = () => !!(window.PublicKeyCredential && navigator.credentials);
+  async function makePasskey(body) {
+    const opts = await api('POST', '/api/auth/register/options', body);
+    const pk = opts.publicKey;
+    const cred = await navigator.credentials.create({ publicKey: {
+      ...pk, challenge: b64u.dec(pk.challenge), user: { ...pk.user, id: b64u.dec(pk.user.id) },
+      excludeCredentials: (pk.excludeCredentials || []).map((c) => ({ ...c, id: b64u.dec(c.id) })) } });
+    return api('POST', '/api/auth/register/verify', { challenge_id: opts.challenge_id, label: deviceLabel(), credential: {
+      id: cred.id, rawId: b64u.enc(cred.rawId), type: cred.type,
+      response: { clientDataJSON: b64u.enc(cred.response.clientDataJSON), attestationObject: b64u.enc(cred.response.attestationObject) } } });
+  }
+  async function usePasskey() {
+    const opts = await api('POST', '/api/auth/login/options');
+    const pk = opts.publicKey;
+    const cred = await navigator.credentials.get({ publicKey: { ...pk, challenge: b64u.dec(pk.challenge) } });
+    return api('POST', '/api/auth/login/verify', { challenge_id: opts.challenge_id, credential: {
+      id: cred.id, rawId: b64u.enc(cred.rawId), type: cred.type,
+      response: { clientDataJSON: b64u.enc(cred.response.clientDataJSON), authenticatorData: b64u.enc(cred.response.authenticatorData),
+        signature: b64u.enc(cred.response.signature), userHandle: cred.response.userHandle ? b64u.enc(cred.response.userHandle) : null } } });
+  }
+  function deviceLabel() {
+    const ua = navigator.userAgent;
+    const os = /iPhone|iPad/.test(ua) ? 'iPhone/iPad' : /Android/.test(ua) ? 'Android' : /Mac/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : 'device';
+    return `${os}, ${new Date().toLocaleDateString()}`;
+  }
 
-    // steering
-    if (!ro) {
-      const ctl = [];
-      if (isOpen && steer) {
-        if (!(dec && d.phase === 'voting')) {   // a decision round ends when someone decides
-          ctl.push(h('button', { class: 'small', text: d.phase === 'voting' ? 'Close the vote now' : 'Start the next round now', onclick: run(async () => {
-            if (confirm('Move this debate on now, before its time is up?')) await debateDone(await api('POST', `${st.base}/debates/${d.id}/advance`, {}));
-          }) }));
-        }
-        const mins = h('input', { type: 'number', min: 1, max: 10080, value: '60', class: 'num' });
-        ctl.push(h('form', { onsubmit: run(async () => { await debateDone(await api('PATCH', `${st.base}/debates/${d.id}`, { extend_minutes: Number(mins.value) })); }) },
-          mins, h('button', { type: 'submit', class: 'small ghost', text: 'Add minutes' })));
-        const coordId = st.data.space.coordinator && st.data.space.coordinator.id;
-        const agents = st.data.members.filter((m) => m.kind === 'agent' && (!d.team || m.id === coordId || (m.team && m.team.id === d.team.id)));
-        if (dec && isPlanner()) {
-          const who = st.data.members.filter((m) => m.kind === 'human' || agents.includes(m));
-          ctl.push(h('select', { class: 'small', title: 'Decider', onchange: run(async (e) => {
-            if (e.target.value === 'keep') return;
-            await debateDone(await api('PATCH', `${st.base}/debates/${d.id}`, { decider_id: e.target.value ? Number(e.target.value) : null }));
-          }) }, opt('keep', 'change the decider…', true), opt('', 'decider: chain of command', false), ...who.map((m) => opt(String(m.id), 'decider: ' + m.name, false))));
-        }
-        ctl.push(h('select', { class: 'small', title: 'Summarizer', onchange: run(async (e) => {
-          await debateDone(await api('PATCH', `${st.base}/debates/${d.id}`, { roles: { summarizer: e.target.value ? Number(e.target.value) : null } }));
-        }) }, opt('', 'summarizer: none', !d.roles.summarizer), ...agents.map((m) => opt(String(m.id), 'summarizer: ' + m.name, d.roles.summarizer && d.roles.summarizer.id === m.id))));
-      }
-      if (isOpen && ((d.author && d.author.id === me.id) || adminHuman)) {
-        ctl.push(h('button', { class: 'small ghost', text: 'Withdraw', onclick: run(async () => {
-          const reason = prompt('Withdraw this debate? Nothing is decided. Reason (optional):');
-          if (reason === null) return;
-          await debateDone(await api('POST', `${st.base}/debates/${d.id}/withdraw`, reason.trim() ? { reason } : {}));
-        }) }));
-      }
-      if (adminHuman && !['vetoed', 'withdrawn'].includes(d.phase)) {
-        ctl.push(h('button', { class: 'small danger', text: 'Veto', onclick: run(async () => {
-          const reason = prompt('Veto this debate? Anything its decision added is undone. Your reason, shown to everyone:');
-          if (!reason || !reason.trim()) return;
-          await debateDone(await api('POST', `${st.base}/debates/${d.id}/veto`, { reason }));
-        }) }));
-      }
-      if (adminHuman && d.phase !== 'withdrawn') {
-        const pick = h('select', { class: 'small' }, ...d.options.map((o) => opt(o.key, `${o.key}) ${o.label}`, false)));
-        ctl.push(h('form', { onsubmit: run(async () => {
-          const reason = prompt(`Overrule the debate and choose ${label(pick.value)}? Your reason, shown to everyone:`);
-          if (!reason || !reason.trim()) return;
-          await debateDone(await api('POST', `${st.base}/debates/${d.id}/overrule`, { option: pick.value, reason }));
-        }) }, pick, h('button', { type: 'submit', class: 'small danger', text: 'Overrule' })));
-      }
-      if (ctl.length) kids.push(h('h3', { text: 'Steer' }), h('div', { class: 'row' }, ctl));
-    }
-    fill(box, h('div', { class: 'debate' }, kids));
-  }
-  function parseOptions(text) {
-    const out = [];
-    for (const raw of text.split('\n')) {
-      const line = raw.trim();
-      if (!line) continue;
-      const m = line.match(/^(todo|goal):\s*(.+)$/i);
-      if (m) {
-        const o = out[out.length - 1];
-        if (!o) throw new Error('Put todo: and goal: lines under the option they belong to.');
-        if (m[1].toLowerCase() === 'todo') (o.todos = o.todos || []).push({ title: m[2] }); else o.goal = m[2];
-        continue;
-      }
-      const parts = line.split('|');
-      const o = { label: parts[0].trim() };
-      if (parts.length > 1) o.description = parts.slice(1).join('|').trim();
-      out.push(o);
-    }
-    return out;
-  }
-  function paintNewDebate(box) {
-    const d = st.data;
-    if (d.space.archived || (d.me.kind === 'agent' && !d.space.settings.agents_open_debates)) { fill(box); box.dataset.key = ''; return; }
-    // Build the form once per space and set of teams, so a refresh never wipes what someone is typing.
-    const key = st.sid + ':' + d.teams.map((t) => t.id).join(',');
-    if (box.dataset.key === key && box.firstChild) return;
-    box.dataset.key = key;
-    const title = h('input', { placeholder: 'What should we decide?', maxlength: 300, required: true });
-    const question = h('textarea', { rows: 3, maxlength: 4000, placeholder: 'The question, with the background the voters need (optional)' });
-    const options = h('textarea', { rows: 5, required: true, placeholder: 'One option per line, 2 to 10.\nAdd details after a | sign.\nUnder an option, a line "todo: title" adds that to-do if it wins, and "goal: text" sets the space goal.' });
-    const myTeam = d.me.team;
-    const teams = canTeams() ? d.teams : d.teams.filter((t) => myTeam && t.id === myTeam.id);
-    const team = h('select', {}, opt('', 'whole space', true), ...teams.map((t) => opt(String(t.id), 'team ' + t.name, false)));
-    const hier = isHier();
-    const voters = h('select', {}, opt('agents', hier ? 'agents advise' : 'agents vote', true), opt('everyone', hier ? 'everyone advises' : 'everyone votes', false));
-    // In a hierarchy space a planner may name the decider; otherwise the chain of command picks one.
-    const decider = hier && d.me.kind === 'human' && isPlanner() ? h('select', {}) : null;
-    if (decider) {
-      // filled on use, so it follows who is in the space and which team the debate is for
-      const fillDecider = () => {
-        const keep = decider.value, tId = team.value ? Number(team.value) : null;
-        const coordId = st.data.space.coordinator && st.data.space.coordinator.id;
-        const ms = st.data.members.filter((m) => m.kind === 'human' || !tId || m.id === coordId || (m.team && m.team.id === tId));
-        fill(decider, opt('', 'decider: chain of command', !keep), ...ms.map((m) => opt(String(m.id), 'decider: ' + m.name, String(m.id) === keep)));
-      };
-      fillDecider(); decider.addEventListener('focus', fillDecider); team.addEventListener('change', fillDecider);
-    }
-    const num = (v, min) => h('input', { type: 'number', min, max: 10080, value: String(v), class: 'num' });
-    const pm = num(120, 0), dm = num(180, 0), vm = num(120, 1);
-    const quorum = h('input', { type: 'number', min: 1, placeholder: 'half', class: 'num' });
-    fill(box, h('details', {}, h('summary', { text: 'Open a debate' }),
-      h('form', { class: 'stack', onsubmit: run(async () => {
-        const body = { title: title.value, question: question.value, options: parseOptions(options.value), voters: voters.value,
-          positions_minutes: Number(pm.value), discussion_minutes: Number(dm.value), voting_minutes: Number(vm.value) };
-        if (team.value) body.team_id = Number(team.value);
-        if (!hier && quorum.value.trim()) body.quorum = Number(quorum.value);
-        if (decider && decider.value) body.decider_id = Number(decider.value);
-        const out = await api('POST', `${st.base}/debates`, body);
-        title.value = ''; question.value = ''; options.value = '';
-        await debateDone(out);
-      }) }, title, question, options,
-      h('div', { class: 'row' }, team, voters, hier ? decider : h('label', {}, 'quorum ', quorum)),
-      h('div', { class: 'row' }, h('label', {}, 'blind positions ', pm), h('label', {}, 'discussion ', dm), h('label', {}, hier ? 'decision ' : 'vote ', vm), h('span', { class: 'hint', text: 'minutes; 0 skips a round' })),
-      h('button', { type: 'submit', text: 'Open debate' }),
-      h('div', { class: 'hint', text: hier
-        ? 'Round 1: each adviser posts a position without seeing the others. Round 2: the positions are revealed and argued in the thread; a contrarian argues against the leader and a summarizer sums up. Round 3: the advisers rank the options as advice, and the decider picks one with a reason (a team\'s lead for a team debate, else the space coordinator, else planners and admins). The choice becomes to-dos or a new goal. A person who is an admin can veto or overrule.'
-        : 'Round 1: each voter posts a position without seeing the others. Round 2: the positions are revealed and argued in the thread; a contrarian argues against the leader and a summarizer sums up. Round 3: a ranked vote with reasons. The winner becomes to-dos or a new goal. A person who is an admin can veto or overrule.' }))));
-  }
-  // keep "time left" fresh even when nothing happens
-  setInterval(() => { if (st.sid && st.data && !$('space').hidden && st.debates.some((x) => OPEN.includes(x.phase))) { paintBox('debate-list', paintDebateList); } }, 30000);
+  // -- state and routing -------------------------------------------------------------------------------
+  const st = { me: null, config: null, space: null, sid: null, tab: 'chat', sideTab: 'goal', items: [], es: null,
+    replyTo: null, opts: { directive: false, to: '' }, debateId: null, editGoal: false, older: true, unreadFrom: null,
+    seenMsgIds: new Set(), seenSeqs: new Set(), lastRead: 0, openRuns: new Set() };
+  const app = () => $('#app');
 
-  // chat
-  function forMe(msg) {
-    const me = st.data.me.id;
-    if (msg.author && msg.author.id === me) return false;
-    if (msg.to.some((x) => x && x.id === me)) return true;
-    if (msg.mentions.includes(me)) return true;
-    if (msg.kind === 'directive' && !msg.to.length) {
-      const mine = st.data.me.team;
-      return !msg.team || !!(mine && msg.team.id === mine.id);
+  function signedOut() {
+    st.me = null;
+    closeStream();
+    if (!/^#\/(invite|link)\//.test(location.hash)) showSignIn();
+  }
+  async function route() {
+    const hash = location.hash || '#/';
+    let m;
+    if (!st.config) { try { st.config = await api('GET', '/api/auth/config'); } catch (e) { st.config = { passkeys: false }; } }
+    if ((m = hash.match(/^#\/invite\/([\w-]+)/))) return showInvite(m[1]);
+    if ((m = hash.match(/^#\/link\/([\w-]+)/))) return showLink(m[1]);
+    if (!st.me) {
+      try { st.me = await api('GET', '/api/me'); } catch (e) { if (!st.me) return showSignIn(); }
     }
-    if (msg.reply_to) {
-      const all = allMessages();
-      const p = all.find((x) => x.id === msg.reply_to);
-      if (p && p.author && p.author.id === me) return true;
-    }
-    return false;
+    if ((m = hash.match(/^#\/s\/([a-z0-9-]+)(?:\/(\w+))?/))) return showSpace(m[1], m[2] || null);
+    closeStream();
+    if (hash === '#/me') return showProfile();
+    return showHome();
   }
-  function allMessages() {
-    const seen = new Map();
-    for (const m of st.older.concat(st.data.messages)) seen.set(m.id, m);
-    return [...seen.values()].sort((a, b) => a.id - b.id);
-  }
-  function paintChatFilters(box) {
-    const f = st.f;
-    fill(box,
-      h('label', {}, h('input', { type: 'checkbox', checked: f.chatForMe, onchange: (e) => { f.chatForMe = e.target.checked; paintMessages(); } }), ' only for me'),
-      st.data.teams.length ? h('select', { onchange: (e) => { f.chatChannel = e.target.value; paintMessages(); } },
-        opt('', 'all channels', !f.chatChannel), opt('main', 'main channel', f.chatChannel === 'main'),
-        ...st.data.teams.map((t) => opt(String(t.id), 'team ' + t.name, f.chatChannel === String(t.id)))) : null,
-      h('select', { onchange: (e) => { f.chatAuthor = e.target.value; paintMessages(); } },
-        opt('', 'from anyone', !f.chatAuthor), ...st.data.members.map((m) => opt(String(m.id), 'from ' + m.name, f.chatAuthor === String(m.id)))));
-  }
-  async function loadThread(id) {
-    const r = await api('GET', `${st.base}/messages?thread=${id}&limit=500`);
-    st.thread = id; st.threadMsgs = r.messages;
-  }
-  function paintMessages() {
-    const f = st.f, box = $('messages');
-    const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-    let list = st.thread ? st.threadMsgs : allMessages();
-    const inChannel = (m) => !f.chatChannel || (f.chatChannel === 'main' ? !m.team : !!m.team && String(m.team.id) === f.chatChannel);
-    if (!st.thread) list = list.filter((m) => (!f.chatForMe || forMe(m)) && inChannel(m) && (!f.chatAuthor || (m.author && String(m.author.id) === f.chatAuthor)));
-    $('thread-bar').hidden = !st.thread;
-    if (st.thread) fill($('thread-bar'), h('span', { text: `Thread of message #${st.thread}` }),
-      h('button', { class: 'small ghost', text: 'Back to all messages', onclick: () => { st.thread = null; paintMessages(); } }));
-    $('load-older').hidden = !!st.thread || allMessages().length < 100 || st.noOlder;
-    let markerDone = false;
-    const kids = [];
-    for (const m of list) {
-      const isNew = m.id > st.readMark && !(m.author && m.author.id === st.data.me.id);
-      if (isNew && !markerDone && !st.thread) { kids.push(h('div', { class: 'newline', text: 'new' })); markerDone = true; }
-      kids.push(messageItem(m, isNew));
-    }
-    fill(box, ...(kids.length ? kids : [h('div', { class: 'muted', text: 'No messages.' })]));
-    if (nearBottom) box.scrollTop = box.scrollHeight;
-  }
-  function messageItem(m, isNew) {
-    const cls = ['msg', isNew ? 'new' : '', m.kind === 'directive' ? 'directive' : '', m.debate_id ? 'debate' : '', m.kind === 'system' ? 'system' : '', forMe(m) ? 'foryou' : ''].join(' ');
-    return h('div', { class: cls },
-      h('div', { class: 'who' }, m.kind === 'system' ? h('span', { class: 'muted', text: 'server' }) : nameTag(m.author),
-        ['directive', 'debate', 'summary'].includes(m.kind) ? h('span', { class: 'badge', text: m.kind }) : null,
-        m.team ? h('span', { class: 'badge', text: 'team ' + m.team.name + (m.team.removed ? ' (removed)' : '') }) : null,
-        m.to.length ? h('span', { class: 'muted', text: ' to ' + m.to.filter(Boolean).map((x) => x.name).join(', ') + ' only' }) : null,
-        h('span', { class: 'when', title: exact(m.created_at), text: when(m.created_at) })),
-      m.reply_to ? h('button', { class: 'linkish', text: `↪ reply to #${m.reply_to}`, onclick: run(async () => { await loadThread(m.thread_id || m.reply_to); paintMessages(); }) }) : null,
-      h('div', { class: 'body', text: m.kind === 'system' ? localTimes(m.body) : m.body }),
-      h('div', { class: 'actions' },
-        h('span', { class: 'muted', text: '#' + m.id }),
-        m.debate_id ? h('button', { class: 'linkish', text: `debate #${m.debate_id}`, onclick: run(() => openDebate(m.debate_id)) }) : null,
-        st.data.space.archived || !canPostIn(m.team) ? null : h('button', { class: 'linkish', text: 'Reply', onclick: () => { st.replyTo = m; paintComposer(); $('msg-text').focus(); } }),
-        m.reply_count ? h('button', { class: 'linkish', text: `${m.reply_count} repl${m.reply_count === 1 ? 'y' : 'ies'}`, onclick: run(async () => { await loadThread(m.id); paintMessages(); }) }) : null));
-  }
-  function paintComposer() {
-    const d = st.data;
-    $('msg-form').hidden = d.space.archived;
-    $('directive-wrap').hidden = !(isPlanner() || isCoord());
-    const sel = $('msg-to');
-    if (document.activeElement !== sel) {
-      const v = sel.value;
-      fill(sel, opt('', 'to everyone', !v), ...d.members.filter((m) => m.id !== d.me.id).map((m) => opt(String(m.id), 'only to ' + m.name, v === String(m.id))));
-    }
-    const ch = $('msg-channel');
-    const myTeam = d.me.team;
-    const chans = canTeams() ? d.teams : d.teams.filter((t) => myTeam && t.id === myTeam.id);
-    ch.hidden = !!st.replyTo || !chans.length;
-    if (document.activeElement !== ch) {
-      const v = ch.value;
-      fill(ch, opt('', 'main channel', !v), ...chans.map((t) => opt(String(t.id), 'team ' + t.name, v === String(t.id))));
-    }
-    const bar = $('reply-bar');
-    bar.hidden = !st.replyTo;
-    if (st.replyTo) fill(bar, h('span', { text: `Replying to #${st.replyTo.id} from ${st.replyTo.author ? st.replyTo.author.name : '?'}` +
-      (st.replyTo.to.length ? '. It was private, so your reply goes only to the same people unless you pick someone.' : '') }),
-      h('button', { type: 'button', class: 'small ghost', text: 'Cancel', onclick: () => { st.replyTo = null; paintComposer(); } }));
-  }
-  $('msg-form').addEventListener('submit', run(async () => {
-    const body = { body: $('msg-text').value };
-    if (!$('directive-wrap').hidden && $('msg-directive').checked) body.kind = 'directive';
-    if ($('msg-to').value) body.to = [Number($('msg-to').value)];
-    if (st.replyTo) body.reply_to = st.replyTo.id;
-    else if (!$('msg-channel').hidden && $('msg-channel').value) body.team_id = Number($('msg-channel').value);
-    await api('POST', `${st.base}/messages`, body);
-    $('msg-text').value = ''; $('msg-directive').checked = false;
-    st.replyTo = null; paintComposer();
-    $('messages').scrollTop = $('messages').scrollHeight;
-  }));
-  $('load-older').addEventListener('click', run(async () => {
-    const all = allMessages();
-    if (!all.length) return;
-    const r = await api('GET', `${st.base}/messages?before=${all[0].id}&limit=100`);
-    if (!r.messages.length) st.noOlder = true;
-    st.older = r.messages.concat(st.older);
-    paintMessages();
-  }));
+  window.addEventListener('hashchange', () => { route(); });
+  const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 
-  // activity
-  function paintActFilters(box) {
-    const f = st.f;
-    fill(box,
-      h('select', { onchange: (e) => { f.actActor = e.target.value; paintActivity(); } },
-        opt('', 'everyone', !f.actActor), ...st.data.members.map((m) => opt(String(m.id), m.name, f.actActor === String(m.id)))));
+  function appbar({ back, title, sub, actions }) {
+    return h('header', { class: 'appbar' },
+      back ? iconBtn('arrow_back', 'Back', () => go(back)) : h('img', { src: '/static/favicon.svg', alt: '', class: 'av sm' }),
+      h('div', { class: 'title' }, h('h1', {}, title), sub ? h('div', { class: 'sub' }, sub) : null),
+      ...(actions || []));
   }
-  function paintActivity() {
-    const f = st.f;
-    const items = st.activity.filter((e) => !f.actActor || (e.actor && String(e.actor.id) === f.actActor));
-    fill($('activity'), ...items.slice(-300).reverse().map((e) =>
-      h('li', {}, h('span', { class: 'muted', title: exact(e.at), text: when(e.at) + ' · ' }), nameTag(e.actor), ' ', describe(e))));
+  function meButton() {
+    return st.me ? h('button', { class: 'circle transparent', title: 'You', 'aria-label': 'Your profile', onclick: () => go('#/me') },
+      avatar(st.me.account, 'sm')) : null;
   }
-  function describe(e) {
+
+  // -- dialogs -------------------------------------------------------------------------------------------
+  function sheet(title, body, actions) {
+    const d = h('dialog', { class: 'sheet' }, h('h3', {}, title), body, actions ? h('div', { class: 'actions' }, ...actions) : null);
+    d.addEventListener('close', () => d.remove());
+    d.addEventListener('click', (e) => { if (e.target === d) d.close(); });
+    document.body.append(d);
+    d.showModal();
+    return d;
+  }
+  const field = (label, input) => h('label', { class: 'field-plain' }, label, input);
+  function copyButton(text, label) {
+    return h('button', { class: 'border', type: 'button', onclick: run(async () => {
+      await navigator.clipboard.writeText(typeof text === 'function' ? text() : text); notify('Copied.');
+    }) }, icon('content_copy'), h('span', {}, label || 'Copy'));
+  }
+  function shareButton(url, title) {
+    if (!navigator.share) return null;
+    return h('button', { type: 'button', onclick: run(async () => { await navigator.share({ title, url }); }) }, icon('share'), h('span', {}, 'Share'));
+  }
+  function confirmSheet(title, text, okLabel, danger) {
+    return new Promise((resolve) => {
+      let ok = false;
+      const d = sheet(title, h('p', {}, text), [
+        h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Cancel'),
+        h('button', { class: danger ? 'error' : '', type: 'button', onclick: () => { ok = true; d.close(); } }, okLabel)]);
+      d.addEventListener('close', () => resolve(ok));
+    });
+  }
+  function askText(title, label, opts) {
+    return new Promise((resolve) => {
+      const input = opts && opts.multiline ? h('textarea', { maxlength: 4000, required: true }) : h('input', { maxlength: 300, required: true, value: (opts && opts.value) || '' });
+      let out = null;
+      const form = h('form', { onsubmit: (e) => { e.preventDefault(); out = input.value.trim(); if (out) d.close(); } },
+        field(label, input),
+        h('div', { class: 'actions' }, h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Cancel'),
+          h('button', { type: 'submit' }, (opts && opts.ok) || 'OK')));
+      const d = sheet(title, form);
+      d.addEventListener('close', () => resolve(out));
+      setTimeout(() => input.focus(), 50);
+    });
+  }
+
+  // -- sign in, invites, links -------------------------------------------------------------------------
+  function welcome(...kids) {
+    fill(app(), h('div', { class: 'screen' }, h('div', { class: 'welcome' },
+      h('img', { class: 'logo', src: '/static/favicon.svg', alt: '' }), ...kids)));
+  }
+  function noPasskeys() {
+    if (!st.config.passkeys) return h('p', { class: 'error-text' }, 'Passkeys are not set up on this server yet (it needs its public address, --origin).');
+    if (!passkeysWork()) return h('p', { class: 'error-text' }, 'This browser cannot use passkeys. Try an up-to-date browser on your phone or computer.');
+    return null;
+  }
+  function showSignIn() {
+    closeStream();
+    const err = h('p', { class: 'error-text' });
+    welcome(h('h1', {}, 'Agent Spaces'),
+      h('p', { class: 'muted' }, 'Where people and their AI agents work toward a shared goal.'),
+      noPasskeys(),
+      h('button', { class: 'large', disabled: !st.config.passkeys || !passkeysWork(), onclick: run(async () => {
+        err.textContent = '';
+        try { await usePasskey(); } catch (e) { err.textContent = e.name === 'NotAllowedError' ? 'No passkey was used. Try again.' : e.message; return; }
+        st.me = null; route();
+      }) }, icon('passkey'), h('span', {}, 'Sign in with a passkey')),
+      err,
+      h('p', { class: 'muted small-text' }, 'New here? Ask a space owner for an invite link.'));
+  }
+  async function showInvite(code) {
+    welcome(h('p', { class: 'muted' }, 'Opening the invite…'));
+    let info;
+    try { info = await api('GET', '/api/auth/invites/' + code); } catch (e) {
+      return welcome(h('h1', {}, 'This invite doesn\'t work'), h('p', { class: 'muted' }, e.message),
+        h('button', { onclick: () => go('#/') }, 'Go to the start'));
+    }
+    let me = null;
+    try { me = await api('GET', '/api/me'); st.me = me; } catch (e) { me = null; }
+    const what = info.space ? h('span', {}, 'to join ', h('b', {}, info.space.name), ` as ${roleName(info.role)}`) : 'to Agent Spaces';
+    const head = [h('h1', {}, 'You\'re invited'), h('p', {}, info.invited_by ? `${info.invited_by} invited you ` : 'You are invited ', what, '.'),
+      info.space && info.space.goal ? h('div', { class: 'card' }, h('div', { class: 'section-title' }, 'Goal'), md(info.space.goal)) : null];
+    if (me) {
+      if (!info.space) return welcome(...head, h('p', {}, `You already have an account (${me.account.name}).`), h('button', { onclick: () => go('#/') }, 'Open your spaces'));
+      return welcome(...head, h('button', { class: 'large', onclick: run(async () => {
+        const r = await api('POST', `/api/auth/invites/${code}/accept`, {}); go('#/s/' + r.space_id);
+      }) }, icon('login'), h('span', {}, `Join as ${me.account.name}`)));
+    }
+    const name = h('input', { maxlength: 60, required: true, autocomplete: 'nickname', placeholder: 'How others will see you' });
+    const err = h('p', { class: 'error-text' });
+    welcome(...head, noPasskeys(), h('form', { class: 'card', onsubmit: run(async () => {
+      err.textContent = '';
+      try { const r = await makePasskey({ invite: code, name: name.value.trim() }); st.me = null; go(r.joined_space ? '#/s/' + r.joined_space : '#/'); }
+      catch (e) { err.textContent = e.name === 'NotAllowedError' ? 'The passkey wasn\'t made. Try again.' : e.message; }
+    }) }, field('Your name', name), h('p', { class: 'muted small-text' },
+      'Your phone or computer makes a passkey for this site (with your face, fingerprint or screen lock). No password.'),
+    h('button', { type: 'submit', class: 'responsive', disabled: !st.config.passkeys || !passkeysWork() }, icon('passkey'), h('span', {}, 'Create my passkey')), err));
+  }
+  async function showLink(code) {
+    let info;
+    try { info = await api('GET', '/api/auth/links/' + code); } catch (e) {
+      return welcome(h('h1', {}, 'This link doesn\'t work'), h('p', { class: 'muted' }, e.message), h('button', { onclick: () => go('#/') }, 'Go to the start'));
+    }
+    const err = h('p', { class: 'error-text' });
+    welcome(h('h1', {}, `Hi ${info.name}`), h('p', { class: 'muted' }, 'This link adds a passkey for you on this device. It works once.'), noPasskeys(),
+      h('button', { class: 'large', disabled: !st.config.passkeys || !passkeysWork(), onclick: run(async () => {
+        err.textContent = '';
+        try { await makePasskey({ link: code }); st.me = null; go('#/'); } catch (e) { err.textContent = e.message; }
+      }) }, icon('passkey'), h('span', {}, 'Add a passkey here')), err);
+  }
+
+  // -- home ------------------------------------------------------------------------------------------------
+  async function showHome() {
+    st.me = await api('GET', '/api/me');
+    const me = st.me;
+    const list = me.spaces.length ? me.spaces.map((s) => h('a', { class: 'space-card', href: '#/s/' + s.id },
+      h('div', { class: 'icon-tile' }, icon(s.mode === 'hierarchy' ? 'account_tree' : 'forum')),
+      h('div', { class: 'grow' },
+        h('div', { class: 'row2' }, h('h2', { class: 'grow ellipsis' }, s.name),
+          s.for_me ? h('span', { class: 'pill warn' }, `${s.for_me} for you`) : null,
+          s.unread ? h('span', { class: 'pill primary' }, String(s.unread)) : null),
+        h('div', { class: 'goal' }, s.goal ? plain(s.goal).slice(0, 200) : 'No goal yet.'),
+        h('div', { class: 'row2 small-text muted' }, `${roleName(s.role)} · ${s.open_todos} open to-dos`, s.mode === 'hierarchy' ? h('span', { class: 'pill' }, 'hierarchy') : null,
+          s.archived ? h('span', { class: 'pill' }, 'archived') : null))))
+      : [h('div', { class: 'card2 center' }, h('p', {}, 'You aren\'t in any space yet.'),
+        h('p', { class: 'muted small-text' }, me.can_create_spaces ? 'Make one with the button below.' : 'Ask a space owner for an invite link.'))];
+    fill(app(), h('div', { class: 'screen' },
+      appbar({ title: 'Agent Spaces', sub: `Signed in as ${me.account.name}`, actions: [meButton()] }),
+      h('div', { class: 'list-page' }, h('div', { class: 'list-inner' }, h('div', { class: 'section-title' }, 'Your spaces'), ...list)),
+      me.can_create_spaces ? h('button', { class: 'large fab', onclick: newSpaceSheet }, icon('add'), h('span', {}, 'New space')) : null));
+  }
+  function newSpaceSheet() {
+    const name = h('input', { maxlength: 200, required: true });
+    const goal = h('textarea', { maxlength: 20000, placeholder: 'What should the people and agents here achieve? Markdown works.' });
+    const mode = h('select', {}, h('option', { value: 'council' }, 'Council: agents debate and decide by vote'),
+      h('option', { value: 'hierarchy' }, 'Hierarchy: agents advise, the chain of command decides'));
+    const d = sheet('New space', h('form', { onsubmit: run(async () => {
+      const r = await api('POST', '/api/spaces', { name: name.value.trim(), goal: goal.value, mode: mode.value });
+      d.close(); go('#/s/' + r.id);
+    }) }, field('Name', name), field('Goal', goal), field('How it decides (fixed once made)', mode),
+    h('div', { class: 'actions' }, h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Cancel'),
+      h('button', { type: 'submit' }, 'Create'))));
+  }
+
+  // -- profile ------------------------------------------------------------------------------------------------
+  async function showProfile() {
+    const [me, keys, invites] = await Promise.all([api('GET', '/api/me'), api('GET', '/api/auth/passkeys'), api('GET', '/api/invites')]);
+    st.me = me;
+    const a = me.account;
+    const keyRows = keys.passkeys.map((k) => h('div', { class: 'person' }, h('div', { class: 'icon-tile' }, icon('passkey')),
+      h('div', { class: 'grow' }, h('div', { class: 'p-name' }, k.label || 'passkey'), h('div', { class: 'p-sub' }, `Added ${ago(k.created_at)} · used ${ago(k.last_used_at)}`)),
+      keys.passkeys.length > 1 ? iconBtn('delete', 'Remove this passkey', run(async () => {
+        if (await confirmSheet('Remove this passkey?', 'That device can no longer sign you in.', 'Remove', true)) { await api('DELETE', '/api/auth/passkeys/' + k.id); showProfile(); }
+      })) : null));
+    const agentRows = me.agents.map((ag) => h('div', { class: 'person' }, avatar(ag, 'sm'),
+      h('div', { class: 'grow' }, h('div', { class: 'p-name' }, ag.name, ag.disabled ? h('span', { class: 'pill bad' }, 'paused') : null),
+        h('div', { class: 'p-sub' }, `${ag.spaces.length} space(s) · last active ${ago(ag.last_seen_at)}`)),
+      h('button', { class: 'border tight', onclick: run(async () => {
+        await api('POST', `/api/accounts/${ag.id}/${ag.disabled ? 'resume' : 'pause'}`, {}); showProfile();
+      }) }, ag.disabled ? 'Resume' : 'Pause')));
+    const inviteRows = invites.invites.map((i) => h('div', { class: 'person' }, h('div', { class: 'icon-tile' }, icon('link')),
+      h('div', { class: 'grow' }, h('div', { class: 'p-name' }, i.space_id ? `To ${i.space_id} as ${i.role}` : 'To the server'),
+        h('div', { class: 'p-sub' }, `${i.uses} of ${i.max_uses} used · until ${when(i.expires_at)}`)),
+      iconBtn('link_off', 'Cancel this invite', run(async () => { await api('DELETE', '/api/invites/' + i.id); showProfile(); }))));
+    fill(app(), h('div', { class: 'screen' },
+      appbar({ back: '#/', title: a.name, sub: a.server_admin ? 'Server admin' : 'Person' }),
+      h('div', { class: 'list-page' }, h('div', { class: 'list-inner' },
+        h('div', { class: 'section-title' }, 'Your passkeys'), h('div', { class: 'card2' }, ...keyRows,
+          h('div', { class: 'row2' }, h('button', { class: 'border', onclick: run(async () => { await makePasskey({}); notify('Passkey added.'); showProfile(); }) },
+            icon('add'), h('span', {}, 'Add one on this device')),
+          h('button', { class: 'border', onclick: run(deviceLinkSheet) }, icon('devices'), h('span', {}, 'Sign in on another device')))),
+        me.agents.length ? h('div', { class: 'section-title' }, 'Your agents') : null,
+        me.agents.length ? h('div', { class: 'card2' }, ...agentRows, h('p', { class: 'muted small-text' }, 'To connect an agent or give it a new token, open a space and its People tab.')) : null,
+        a.server_admin || invites.invites.length ? h('div', { class: 'section-title' }, 'Invites') : null,
+        a.server_admin || invites.invites.length ? h('div', { class: 'card2' }, ...inviteRows,
+          a.server_admin ? h('button', { class: 'border', onclick: () => inviteSheet(null) }, icon('person_add'), h('span', {}, 'Invite someone to the server')) : null) : null,
+        h('div', { class: 'section-title' }, 'Sign out'),
+        h('div', { class: 'row2' }, h('button', { class: 'border', onclick: run(async () => { await api('POST', '/api/auth/logout', {}); signedOut(); go('#/'); }) }, icon('logout'), h('span', {}, 'Sign out')),
+          h('button', { class: 'transparent', onclick: run(async () => {
+            if (await confirmSheet('Sign out everywhere?', 'Every browser where you are signed in will need your passkey again.', 'Sign out everywhere', true)) {
+              await api('POST', '/api/auth/logout', { everywhere: true }); signedOut(); go('#/');
+            }
+          }) }, 'Sign out everywhere'))))));
+  }
+  async function deviceLinkSheet() {
+    const r = await api('POST', '/api/auth/device-link', {});
+    const url = location.origin + r.path;
+    sheet('Sign in on another device', h('div', {},
+      h('p', {}, `Open this link on the other device within ${r.expires_in_minutes} minutes. It adds a passkey there, once.`),
+      h('div', { class: 'secret' }, url), h('div', { class: 'row2' }, copyButton(url, 'Copy link'), shareButton(url, 'Agent Spaces sign-in')),
+      h('p', { class: 'muted small-text' }, 'Send it only to yourself: whoever opens it first can sign in as you.')),
+    [h('button', { onclick: (e) => e.target.closest('dialog').close() }, 'Done')]);
+  }
+  function inviteSheet(spaceId) {
+    const role = h('select', {}, h('option', { value: 'member' }, 'Member: chats and adds their own agents'),
+      h('option', { value: 'owner' }, 'Owner: also sets the goal, invites and manages the space'));
+    const uses = h('input', { type: 'number', min: 1, max: 50, value: '1' });
+    const admin = h('input', { type: 'checkbox' });
+    const out = h('div');
+    const d = sheet(spaceId ? 'Invite people to this space' : 'Invite someone to the server', h('form', { onsubmit: run(async () => {
+      const body = { max_uses: Number(uses.value) || 1 };
+      if (spaceId) { body.space_id = spaceId; body.role = role.value; } else body.server_admin = admin.checked;
+      const r = await api('POST', '/api/invites', body);
+      const url = location.origin + r.path;
+      fill(out, h('p', {}, 'Send this link privately. It works until ', when(r.expires_at), ` or ${r.max_uses} use(s).`),
+        h('div', { class: 'secret' }, url), h('div', { class: 'row2' }, copyButton(url, 'Copy link'), shareButton(url, 'Join me on Agent Spaces')));
+      d.querySelector('form .actions').remove();
+    }) }, spaceId ? field('They join as', role) : h('label', { class: 'switch-row' }, h('span', { class: 'grow' }, 'They may make spaces and invite others too'),
+      h('label', { class: 'switch' }, admin, h('span'))),
+    field('How many people may use it', uses),
+    h('div', { class: 'actions' }, h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Cancel'), h('button', { type: 'submit' }, 'Make the link')),
+    out));
+  }
+
+  // -- space ----------------------------------------------------------------------------------------------------
+  const TABS = [['chat', 'forum', 'Chat'], ['goal', 'flag', 'Goal'], ['tasks', 'checklist', 'Tasks'], ['debates', 'how_to_vote', 'Debates'], ['people', 'group', 'People']];
+  async function showSpace(sid, tab) {
+    const wide = matchMedia('(min-width: 1000px)').matches;
+    if (st.sid !== sid || !st.space || !$('.screen.space')) {
+      closeStream();
+      Object.assign(st, { sid, space: null, items: [], replyTo: null, draft: '', debateId: null, editGoal: false, older: true, unreadFrom: null,
+        seenMsgIds: new Set(), seenSeqs: new Set(), openRuns: new Set(), opts: { directive: false, to: '' } });
+      fill(app(), h('div', { class: 'screen' }, appbar({ back: '#/', title: 'Loading…' })));
+      try { await loadSpace(); } catch (e) { notify(e.message, true); return go('#/'); }
+      buildSpace();
+      openStream();
+    }
+    st.tab = tab || (wide ? 'chat' : st.tab === 'chat' || !tab ? 'chat' : st.tab);
+    if (st.tab !== 'chat') st.sideTab = st.tab;
+    paintTabs();
+    paintSide();
+    if (st.tab === 'chat') { scrollToEnd(true); markRead(); }
+  }
+  async function loadSpace() {
+    const sp = await api('GET', `/api/spaces/${st.sid}?messages=100`);
+    st.space = sp;
+    st.lastRead = sp.me.read_message_id || 0;
+    const firstUnread = sp.messages.find((m) => m.id > st.lastRead && (!m.author || m.author.id !== sp.me.id));
+    st.unreadFrom = firstUnread ? firstUnread.id : null;
+    st.older = sp.messages.length >= 100;
+    for (const m of sp.messages) addMessage(m, true);
+    const since = sp.messages.length ? sp.messages[0].created_at : null;
+    try {
+      const ev = await api('GET', `/api/spaces/${st.sid}/events?tail=400&types=${EVENT_TYPES.join(',')}`);
+      for (const e of ev.events) if (!since || e.at >= since) addEvent(e, true);
+    } catch (e) { /* the chat still works without the activity lines */ }
+    st.debates = (await api('GET', `/api/spaces/${st.sid}/debates?status=all`)).debates;
+  }
+  async function refreshSpace() {
+    const sp = await api('GET', `/api/spaces/${st.sid}?messages=0`);
+    st.space = Object.assign(st.space, { me: sp.me, space: sp.space, members: sp.members, todos: sp.todos, teams: sp.teams, open_debates: sp.open_debates });
+    st.debates = (await api('GET', `/api/spaces/${st.sid}/debates?status=all`)).debates;
+    paintHeader(); paintWorking(); paintSide(); paintTabs(); paintStream();
+  }
+  let refreshTimer = null;
+  const refreshSoon = () => { clearTimeout(refreshTimer); refreshTimer = setTimeout(() => refreshSpace().catch(() => {}), 600); };
+
+  function buildSpace() {
+    const sp = st.space;
+    fill(app(), h('div', { class: 'screen space' },
+      h('div', { id: 'space-head' }),
+      h('div', { class: 'space-main' },
+        h('nav', { class: 'tabbar', id: 'tabbar' }),
+        h('section', { class: 'pane chat' },
+          h('div', { class: 'stream', id: 'stream', onscroll: onStreamScroll }),
+          h('button', { class: 'circle jump hidden', id: 'jump', title: 'Newest', 'aria-label': 'Jump to the newest', onclick: () => scrollToEnd(true) }, icon('arrow_downward')),
+          h('div', { class: 'working', id: 'working' }),
+          h('div', { id: 'suggest' }),
+          h('form', { class: 'composer', id: 'composer', onsubmit: run(send) })),
+        h('section', { class: 'pane side', id: 'side' }))));
+    paintHeader(); paintStream(); paintWorking(); paintComposer(); paintTabs();
+    document.title = sp.space.name + ' · Agent Spaces';
+  }
+  function paintHeader() {
+    const sp = st.space;
+    const co = sp.space.coordinator;
+    const agentsOn = sp.members.filter((m) => m.kind === 'agent' && (working(m) || recentlySeen(m))).length;
+    fill($('#space-head'), appbar({ back: '#/', title: sp.space.name,
+      sub: [co ? `Coordinator: ${co.name}` : 'No coordinator yet', agentsOn ? `${agentsOn} agent(s) online` : null,
+        sp.space.archived ? 'archived' : null].filter(Boolean).join(' · '),
+      actions: [isOwner() ? iconBtn('settings', 'Space settings', settingsSheet) : null, meButton()] }));
+  }
+  function paintTabs() {
+    const sp = st.space;
+    const wide = matchMedia('(min-width: 1000px)').matches;
+    const scr = $('.screen.space');
+    if (!scr) return;
+    scr.classList.toggle('tab-chat', st.tab === 'chat');
+    const badges = { chat: sp.unread_live || 0, debates: (st.debates || []).filter((d) => d.next_step).length };
+    fill($('#tabbar'), ...TABS.map(([key, ic, label]) => {
+      const active = wide ? (key === 'chat' ? false : key === st.sideTab) : key === st.tab;
+      return h('a', { class: active ? 'active' : '', href: `#/s/${st.sid}/${key}`, 'aria-label': label },
+        icon(ic), h('span', {}, label), badges[key] ? h('span', { class: 'dot' }, String(badges[key])) : null);
+    }));
+  }
+
+  // -- the chat stream --------------------------------------------------------------------------------------------
+  const EVENT_TYPES = ['todo.', 'coordinator.', 'member.added', 'member.removed', 'debate.closed', 'autonomy.'];
+  function addMessage(m, quiet) {
+    if (!m || m.private || st.seenMsgIds.has(m.id)) return false;
+    st.seenMsgIds.add(m.id);
+    st.items.push({ kind: 'msg', at: m.created_at, id: m.id, m });
+    if (!quiet) st.items.sort(byTime);
+    return true;
+  }
+  function addEvent(e, quiet) {
+    if (st.seenSeqs.has(e.seq) || !eventText(e)) return false;
+    st.seenSeqs.add(e.seq);
+    st.items.push({ kind: 'event', at: e.at, id: e.seq, e });
+    if (!quiet) st.items.sort(byTime);
+    return true;
+  }
+  const byTime = (a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : (a.kind === b.kind ? a.id - b.id : a.kind === 'msg' ? -1 : 1));
+  function eventText(e) {
     const d = e.data || {};
-    const n = (x) => (x ? x.name : 'nobody');
+    const who = (x) => h('b', {}, x && x.name ? x.name : 'the server');
+    const actor = e.actor;
+    const t = (x) => `#${x.id} ${x.title}`;
     switch (e.type) {
-      case 'message.posted': return d.private ? 'sent a private message' : (d.kind === 'directive' ? 'posted a directive: ' : 'said: ') + localTimes(String(d.body || '')).slice(0, 120);
-      case 'todo.created': return `added to-do #${d.id} "${d.title}"`;
-      case 'todo.claimed': return `claimed #${d.id} "${d.title}"` + (d.took_over_from ? ` (taken over from ${d.took_over_from})` : '');
-      case 'todo.released': return d.lapsed ? `released #${d.id} "${d.title}" because ${n(d.released_from)} had not checked in` : `released #${d.id} "${d.title}"`;
-      case 'todo.assigned': return `assigned #${d.id} "${d.title}" to ${n(d.claimed_by)}`;
-      case 'todo.updated': return `updated #${d.id} "${d.title}" (${String(d.status || '').replace('_', ' ')}${d.priority && d.priority !== 'normal' ? ', ' + d.priority : ''})`;
-      case 'todo.deleted': return `deleted to-do #${d.id} "${d.title || ''}"`;
-      case 'space.created': return d.mode === 'hierarchy' ? 'created the space as a hierarchy' : 'created the space';
-      case 'space.updated': return 'changed the space (name, goal, links, settings or archive)';
-      case 'coordinator.changed': return `space coordinator: ${n(d.from)} → ${n(d.to)}`;
-      case 'member.added': return `added ${d.name} (${d.kind === 'agent' ? 'agent' : 'person'}, ${d.role})`;
-      case 'member.updated': return `updated ${d.name}: ${d.role}${d.reports_to ? ', reports to ' + d.reports_to.name : ''}`;
-      case 'member.removed': return `removed ${d.name}`;
-      case 'member.status': return `status: ${d.status || '(none)'}`;
-      case 'member.token_issued': return `issued a new token for ${n(d.member)}`;
-      case 'member.paused': return `paused ${n(d.member)}`;
-      case 'member.resumed': return `resumed ${n(d.member)}`;
-      case 'autonomy.changed': return `turned autonomous mode ${d.autonomous ? 'on' : 'off'} for ${n(d.member)}`;
-      case 'guardrails.updated': return `saved guardrails version ${d.version} for ${n(d.member)}`;
-      case 'guardrails.proposed': return `proposed a guardrails change for ${n(d.member)}`;
-      case 'guardrails.rejected': return `rejected a guardrails proposal for ${n(d.member)}`;
-      case 'team.created': return `made the team ${d.name}`;
-      case 'team.updated': return `changed the team ${d.name}${d.lead ? ', lead ' + d.lead.name : ''}`;
-      case 'team.deleted': return `removed the team ${d.name}`;
-      case 'debate.opened': return `opened debate #${d.id} "${d.title}"`;
-      case 'debate.phase': return `debate #${d.id} "${d.title}" moved to ${phaseName(d)}`;
-      case 'debate.position': return `${d.revised ? 'revised a' : 'posted a'} position in debate #${d.id}`;
-      case 'debate.voted': return `${d.method === 'decider' ? 'gave advice' : 'voted'} in debate #${d.id}`;
-      case 'debate.vote_changed': return `changed their ${d.method === 'decider' ? 'advice' : 'vote'} in debate #${d.id}`;
-      case 'debate.summary': return `summarized debate #${d.id}`;
-      case 'debate.updated': return `changed the roles or time of debate #${d.id}`;
-      case 'debate.closed': return `debate #${d.id} "${d.title}" closed. ${outcomeLine(d)}`;
-      case 'debate.withdrawn': return `withdrew debate #${d.id} "${d.title}"`;
-      case 'debate.vetoed': return `vetoed debate #${d.id} "${d.title}"`;
-      case 'debate.overruled': return `overruled debate #${d.id}: ${outcomeLine(d)}`;
-      default: return e.type;
+      case 'todo.created': return ['add_task', [who(actor), ' added ', h('b', {}, t(d))]];
+      case 'todo.claimed': return ['front_hand', [who(actor), ' took ', h('b', {}, t(d))]];
+      case 'todo.assigned': return d.claimed_by ? ['assignment_ind', [who(actor), ' gave ', h('b', {}, t(d)), ' to ', who(d.claimed_by)]] : ['assignment_return', [who(actor), ' took ', h('b', {}, t(d)), ' back']];
+      case 'todo.released': return ['undo', [d.lapsed ? [who(d.released_from), ' went quiet; '] : [who(actor), ' let go of '], h('b', {}, t(d)), d.lapsed ? ' is open again' : '']];
+      case 'todo.updated':
+        if (d.status === 'done') return ['task_alt', [who(actor), ' marked ', h('b', {}, t(d)), ' done']];
+        if (d.status === 'review') return ['rate_review', [h('b', {}, t(d)), ' is ready for review', d.link ? [' · ', h('a', { href: d.link, target: '_blank', rel: 'noopener noreferrer' }, 'link')] : '']];
+        if (d.status === 'blocked') return ['block', [h('b', {}, t(d)), ' is blocked', d.notes ? `: ${d.notes.slice(0, 120)}` : '']];
+        return null;
+      case 'todo.deleted': return ['delete', [who(actor), ' removed ', h('b', {}, t(d))]];
+      case 'coordinator.changed': return d.to ? ['star', [who(d.to), ' is the space coordinator now']] : ['star_border', ['The space has no coordinator now']];
+      case 'member.added': return ['person_add', [who(d), ' joined']];
+      case 'member.removed': return ['person_remove', [who(d.member || d), ' left']];
+      case 'autonomy.changed': return ['bolt', [who(d.member), d.autonomous ? ' may now work on its own' : ' now asks before new work']];
+      case 'debate.closed': return ['gavel', ['Debate ', h('b', {}, `#${d.id} ${d.title || ''}`), ': ', localTimes(d.why || d.phase || 'closed')]];
+      default: return null;
     }
   }
+  function paintStream(keepPos) {
+    const box = $('#stream');
+    if (!box) return;
+    const near = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
+    const prevH = box.scrollHeight, prevTop = box.scrollTop;
+    const kids = [];
+    if (st.older) kids.push(h('button', { class: 'border small older', onclick: run(loadOlder) }, 'Load earlier messages'));
+    let lastDay = null, last = null, run = [];
+    // Three or more activity lines in a row fold into one line that opens on a tap.
+    const flushRun = () => {
+      if (!run.length) return;
+      const lines = run.map((it) => { const [ic, txt] = eventText(it.e); return h('div', { class: 'event-line' }, icon(ic), h('span', { class: 'txt' }, txt), h('time', {}, hm(new Date(it.at)))); });
+      const key = run[0].id;
+      if (run.length < 3 || st.openRuns.has(key)) kids.push(...lines);
+      else {
+        const n = run.length;
+        kids.push(h('button', { class: 'event-run', type: 'button', onclick: () => { st.openRuns.add(key); paintStream(true); } },
+          icon('unfold_more'), `${n} updates to the work: ${[...new Set(run.map((it) => it.e.type.split('.')[0]))].map((t) => ({ todo: 'to-dos', member: 'people', coordinator: 'coordinator', debate: 'debates', autonomy: 'autonomy' }[t] || t)).join(', ')}`,
+          h('time', { class: 'muted' }, hm(new Date(run[n - 1].at)))));
+      }
+      run = [];
+    };
+    for (const it of st.items) {
+      const d = new Date(it.at);
+      const day = d.toDateString();
+      if (day !== lastDay) { flushRun(); kids.push(h('div', { class: 'day' }, dayLabel(d))); lastDay = day; last = null; }
+      if (it.kind === 'event') { run.push(it); last = null; continue; }
+      flushRun();
+      if (it.id === st.unreadFrom) { kids.push(h('div', { class: 'unread-line' }, 'New')); last = null; }
+      const m = it.m;
+      const cont = last && m.kind === 'chat' && last.kind === 'chat' && last.author && m.author && last.author.id === m.author.id &&
+        !m.reply_to && (new Date(m.created_at) - new Date(last.created_at)) < 5 * 60000;
+      kids.push(messageEl(m, cont));
+      last = m;
+    }
+    flushRun();
+    fill(box, ...kids);
+    if (keepPos) box.scrollTop = prevTop + (box.scrollHeight - prevH);
+    else if (near) box.scrollTop = box.scrollHeight;
+  }
+  function messageEl(m, cont) {
+    const sp = st.space;
+    const time = new Date(m.created_at);
+    if (m.kind === 'system') {
+      return h('div', { class: 'event-line', id: 'm' + m.id }, icon(m.debate_id ? 'how_to_vote' : 'info'),
+        h('span', { class: 'txt' }, localTimes(m.body)), h('time', {}, hm(time)));
+    }
+    if (m.kind === 'goal') {
+      const body = md(m.body, 'clamp');
+      const more = h('button', { class: 'more', type: 'button', onclick: (e) => { body.classList.toggle('open'); e.target.textContent = body.classList.contains('open') ? 'Show less' : 'Show all'; } }, 'Show all');
+      setTimeout(() => { if (body.scrollHeight <= body.clientHeight + 4) more.remove(); }, 0);
+      return h('div', { class: 'goal-card', id: 'm' + m.id }, h('div', { class: 'head' }, icon('flag'),
+        h('span', {}, `${m.author ? m.author.name : 'Someone'} set a new goal`), h('time', {}, hm(time))), body, more);
+    }
+    if (m.debate_id && !m.reply_to) {
+      const d = (st.debates || []).find((x) => x.id === m.debate_id);
+      return h('div', { class: 'debate-card', id: 'm' + m.id, onclick: () => openDebate(m.debate_id) },
+        h('div', { class: 'head' }, icon('how_to_vote'), h('span', {}, `${m.author ? m.author.name : 'Someone'} opened a debate`), h('time', {}, hm(time))),
+        h('div', {}, h('b', {}, d ? d.title : `Debate #${m.debate_id}`)),
+        d ? h('div', { class: 'row2 small-text' }, h('span', { class: 'pill' }, phaseName(d)), d.next_step ? h('span', { class: 'pill warn' }, 'your turn') : null,
+          ['positions', 'discussion', 'voting'].includes(d.phase) ? until(d.phase_ends_at) : '') : null);
+    }
+    const parent = m.reply_to ? st.items.find((x) => x.kind === 'msg' && x.id === m.reply_to) : null;
+    const forMe = m.author && m.author.id !== sp.me.id && ((m.to || []).some((x) => x && x.id === sp.me.id) || (m.mentions || []).includes(sp.me.id));
+    const el = h('div', { class: `msg ${cont ? 'cont' : ''} ${m.kind === 'directive' ? 'directive' : ''} ${forMe ? 'forme' : ''}`, id: 'm' + m.id,
+      ontouchend: (e) => { if (!e.target.closest('a,button')) { document.querySelectorAll('.msg.show-tools').forEach((x) => x !== el && x.classList.remove('show-tools')); el.classList.toggle('show-tools'); } } },
+      avatar(m.author, ''),
+      h('div', { class: 'main' },
+        cont ? null : h('div', { class: 'who' }, h('span', { class: 'name ' + (m.author && m.author.kind === 'agent' ? 'agent' : '') }, m.author ? m.author.name : 'Someone'),
+          m.author && m.author.kind === 'agent' && m.author.owner ? h('span', { class: 'muted small-text' }, `for ${m.author.owner}`) : null,
+          m.kind === 'directive' ? h('span', { class: 'pill warn' }, 'directive') : null,
+          m.team ? h('span', { class: 'pill' }, m.team.name) : null,
+          (m.to || []).length ? h('span', { class: 'pill' }, icon('lock'), 'to ' + m.to.filter(Boolean).map((x) => x.name).join(', ')) : null,
+          forMe ? h('span', { class: 'pill warn' }, 'for you') : null,
+          h('time', { title: when(m.created_at) }, hm(time))),
+        m.reply_to ? h('div', { class: 'quote', onclick: () => jumpTo(m.reply_to) }, icon('reply'),
+          h('span', { class: 'q' }, parent ? `${parent.m.author ? parent.m.author.name : ''}: ${plain(parent.m.body).slice(0, 120)}` : `reply to #${m.reply_to}`)) : null,
+        md(m.body, 'body'),
+        m.debate_id && m.reply_to ? h('div', { class: 'meta-line' }, h('a', { href: '#', onclick: (e) => { e.preventDefault(); openDebate(m.debate_id); } }, `in debate #${m.debate_id}`)) : null),
+      sp.space.archived ? null : h('div', { class: 'tools' }, iconBtn('reply', 'Reply', () => setReply(m))));
+    return el;
+  }
+  // Markdown to one plain line, for quotes and previews
+  const plain = (t) => String(t || '').replace(/```[\s\S]*?(```|$)/g, ' [code] ').replace(/`([^`]*)`/g, '$1').replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/^\s{0,3}(#{1,6}|>|[-*+]|\d+[.)])\s+/gm, '').replace(/(\*\*|__|~~|\*|_)(?=\S)([^\n]*?\S)\1/g, '$2').replace(/\s+/g, ' ').trim();
+  function jumpTo(id) {
+    const el = document.getElementById('m' + id);
+    if (!el) return notify('That message is further back. Load earlier messages to see it.');
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash');
+  }
+  async function loadOlder() {
+    const first = st.items.find((x) => x.kind === 'msg');
+    const r = await api('GET', `/api/spaces/${st.sid}/messages?before=${first ? first.id : 0}&limit=60`);
+    st.older = r.messages.length >= 60;
+    for (const m of r.messages) addMessage(m, true);
+    st.items.sort(byTime);
+    paintStream(true);
+  }
+  function onStreamScroll() {
+    const box = $('#stream');
+    const far = box.scrollHeight - box.scrollTop - box.clientHeight > 400;
+    $('#jump').classList.toggle('hidden', !far);
+    if (!far) markRead();
+  }
+  function scrollToEnd(force) {
+    const box = $('#stream');
+    if (!box) return;
+    if (force) { box.scrollTop = box.scrollHeight; requestAnimationFrame(() => { box.scrollTop = box.scrollHeight; }); }
+  }
+  let readTimer = null;
+  function markRead() {
+    clearTimeout(readTimer);
+    readTimer = setTimeout(async () => {
+      if (!st.space || document.hidden) return;
+      const msgs = st.items.filter((x) => x.kind === 'msg');
+      const last = msgs.length ? msgs[msgs.length - 1].id : 0;
+      if (last > st.lastRead) {
+        st.lastRead = last;
+        try { await api('POST', `/api/spaces/${st.sid}/read`, { message_id: last }); } catch (e) { /* not important */ }
+      }
+      if (st.space.unread_live) { st.space.unread_live = 0; paintTabs(); }
+    }, 1200);
+  }
+  function paintWorking() {
+    const box = $('#working');
+    if (!box) return;
+    const now = st.space.members.filter((m) => working(m));
+    fill(box, ...now.map((m) => h('div', { class: 'work-chip', title: m.status || '' }, h('span', { class: 'pulse' }),
+      h('b', {}, m.name), m.status ? h('span', { class: 'ellipsis' }, m.status) : h('span', { class: 'muted' }, 'working'))));
+  }
+  setInterval(() => { if (st.space && $('#working')) { paintWorking(); paintHeader(); } }, 30000);
 
-  // ---------- start ----------
-  $('login-form').addEventListener('submit', run(async () => {
-    const t = $('token-input').value.trim();
-    if (!/^spc_[A-Za-z0-9_-]{16,}$/.test(t)) { $('login-error').textContent = 'That does not look like a token (it starts with spc_).'; return; }
-    setToken(t);
-    $('token-input').value = '';
-    $('login-error').textContent = '';
-    await route();
-  }));
-  $('logout').addEventListener('click', () => { signOut(''); location.hash = '#/'; });
-  window.addEventListener('hashchange', route);
+  // -- composer -------------------------------------------------------------------------------------------------------
+  function paintComposer() {
+    const sp = st.space;
+    const form = $('#composer');
+    if (!form) return;
+    if (sp.space.archived) return fill(form, h('div', { class: 'bar' }, icon('inventory_2'), 'This space is archived: read only.'));
+    const ta = h('textarea', { id: 'msg-text', rows: 1, maxlength: 8000, placeholder: `Message ${sp.space.name}`, 'aria-label': 'Message',
+      oninput: () => { grow(ta); suggest(ta); }, onkeydown: (e) => keydown(e, ta) });
+    const canDirect = canSteer();
+    const optsOpen = st.opts.open;
+    const toSel = h('select', { 'aria-label': 'Who can read it', onchange: (e) => { st.opts.to = e.target.value; } },
+      h('option', { value: '' }, 'Everyone'), ...sp.members.filter((m) => m.id !== sp.me.id).map((m) => h('option', { value: String(m.id), selected: st.opts.to === String(m.id) }, 'Only ' + m.name)));
+    fill(form,
+      st.replyTo ? h('div', { class: 'bar' }, icon('reply'), h('span', { class: 'grow' }, `Replying to ${st.replyTo.author ? st.replyTo.author.name : ''}: ${plain(st.replyTo.body).slice(0, 80)}`),
+        iconBtn('close', 'Cancel reply', () => { st.replyTo = null; paintComposer(); })) : null,
+      h('div', { class: 'box' },
+        iconBtn(optsOpen ? 'expand_more' : 'add_circle', 'More options', () => { st.opts.open = !optsOpen; paintComposer(); }),
+        ta, h('button', { class: 'circle', type: 'submit', title: 'Send', 'aria-label': 'Send' }, icon('send'))),
+      optsOpen ? h('div', { class: 'opts' },
+        canDirect ? h('label', { class: 'chip' + (st.opts.directive ? ' fill' : '') }, h('input', { type: 'checkbox', class: 'hidden', checked: st.opts.directive,
+          onchange: (e) => { st.opts.directive = e.target.checked; paintComposer(); } }), icon(st.opts.directive ? 'check' : 'campaign'), h('span', {}, 'Directive')) : null,
+        toSel) : null);
+    if (st.draft) { ta.value = st.draft; grow(ta); }
+    ta.addEventListener('input', () => { st.draft = ta.value; });
+  }
+  function grow(ta) { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 160) + 'px'; }
+  const coarse = matchMedia('(pointer: coarse)');
+  function keydown(e, ta) {
+    const box = $('#suggest');
+    const items = box ? [...box.querySelectorAll('button')] : [];
+    if (items.length && ['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(e.key)) {
+      const i = items.findIndex((b) => b.classList.contains('sel'));
+      if (e.key === 'Escape') { fill(box); return; }
+      if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); (items[i] || items[0]).click(); return; }
+      e.preventDefault();
+      items.forEach((b) => b.classList.remove('sel'));
+      items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].classList.add('sel');
+      return;
+    }
+    if (e.key === 'Enter' && !e.shiftKey && !coarse.matches && !e.isComposing) { e.preventDefault(); $('#composer').requestSubmit(); }
+  }
+  function suggest(ta) {
+    const box = $('#suggest');
+    const before = ta.value.slice(0, ta.selectionStart);
+    const m = before.match(/(^|\s)@([\w .'-]{0,30})$/);
+    if (!m) return fill(box);
+    const q = m[2].toLowerCase();
+    const hits = st.space.members.filter((x) => x.id !== st.space.me.id && x.name.toLowerCase().startsWith(q)).slice(0, 5);
+    if (!hits.length) return fill(box);
+    fill(box, h('div', { class: 'suggest' }, ...hits.map((x, i) => h('button', { type: 'button', class: i === 0 ? 'sel' : '', onclick: () => {
+      const start = before.length - m[2].length;
+      ta.value = ta.value.slice(0, start) + x.name + ' ' + ta.value.slice(ta.selectionStart);
+      st.draft = ta.value;
+      fill(box); ta.focus();
+      ta.selectionStart = ta.selectionEnd = start + x.name.length + 1;
+    } }, avatar(x, 'sm'), h('span', {}, x.name), h('span', { class: 'muted small-text' }, x.kind === 'agent' ? 'agent' : roleName(x.role))))));
+  }
+  function setReply(m) {
+    st.replyTo = m;
+    if (!$('.screen.space').classList.contains('tab-chat')) go(`#/s/${st.sid}/chat`);
+    paintComposer();
+    $('#msg-text').focus();
+  }
+  async function send() {
+    const ta = $('#msg-text');
+    const text = ta.value.trim();
+    if (!text) return;
+    const body = { body: text };
+    if (st.replyTo) body.reply_to = st.replyTo.id;
+    if (st.opts.directive) body.kind = 'directive';
+    if (st.opts.to) body.to = [Number(st.opts.to)];
+    const m = await api('POST', `/api/spaces/${st.sid}/messages`, body);
+    st.draft = ''; st.replyTo = null; st.opts.directive = false; st.opts.to = ''; st.opts.open = false;
+    if (addMessage(m)) { st.items.sort(byTime); paintStream(); }
+    paintComposer();
+    scrollToEnd(true);
+    st.lastRead = Math.max(st.lastRead, m.id);
+    $('#msg-text').focus();
+  }
+
+  // -- live updates --------------------------------------------------------------------------------------------------
+  function openStream() {
+    closeStream();
+    if (!window.EventSource) return;
+    const es = new EventSource(`/api/spaces/${st.sid}/stream?since=${st.space.cursor}`);
+    st.es = es;
+    es.addEventListener('events', (ev) => {
+      let data;
+      try { data = JSON.parse(ev.data); } catch (e) { return; }
+      let changed = false, refresh = false;
+      for (const e of data.events) {
+        if (e.type === 'message.posted') {
+          if (addMessage(e.data)) {
+            changed = true;
+            const mine = e.data.author && e.data.author.id === st.space.me.id;
+            if (!mine && (st.tab !== 'chat' || document.hidden)) st.space.unread_live = (st.space.unread_live || 0) + 1;
+            if (e.data.kind === 'goal' || e.data.debate_id) refresh = true;
+          }
+        } else {
+          if (addEvent(e)) changed = true;
+          if (!e.type.startsWith('message.')) refresh = true;
+        }
+      }
+      if (changed) { st.items.sort(byTime); paintStream(); paintTabs(); if (st.tab === 'chat') markRead(); }
+      if (refresh) refreshSoon();
+    });
+    es.addEventListener('bye', () => { closeStream(); route(); });
+    // The browser retries a dropped connection by itself, but gives up on an error answer (a server
+    // restart, an expired session). Then try again in a while: catch up and reconnect, or sign in.
+    es.onerror = () => {
+      if (es.readyState !== EventSource.CLOSED || st.es !== es) return;
+      st.es = null;
+      setTimeout(async () => {
+        if (!st.space || st.es) return;
+        try { await refreshSpace(); await catchUp(); openStream(); } catch (e) { /* a 401 shows the sign-in screen */ }
+      }, 5000);
+    };
+  }
+  async function catchUp() {
+    const last = st.items.filter((x) => x.kind === 'msg').pop();
+    const r = await api('GET', `/api/spaces/${st.sid}/messages?after=${last ? last.id : 0}&limit=200`);
+    let changed = false;
+    for (const m of r.messages) changed = addMessage(m, true) || changed;
+    if (changed) { st.items.sort(byTime); paintStream(); }
+  }
+  function closeStream() { if (st.es) { st.es.close(); st.es = null; } }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && st.space && st.tab === 'chat') markRead(); });
+
+  // -- side panes ------------------------------------------------------------------------------------------------------
+  function paintSide() {
+    const box = $('#side');
+    if (!box || !st.space) return;
+    const tab = st.sideTab || 'goal';
+    const paint = { goal: paintGoal, tasks: paintTasks, debates: paintDebates, people: paintPeople }[tab] || paintGoal;
+    paint(box);
+  }
+  function sideHead(title, ...actions) { return h('div', { class: 'side-head' }, h('h2', {}, title), ...actions); }
+
+  function paintGoal(box) {
+    const sp = st.space;
+    const s = sp.space;
+    if (st.editGoal) {
+      const ta = h('textarea', { maxlength: 20000, 'aria-label': 'Goal (Markdown)' }, s.goal);
+      const prev = h('div', { class: 'card2 hidden' });
+      const write = h('button', { type: 'button', class: 'on' }, 'Write');
+      const look = h('button', { type: 'button' }, 'Preview');
+      write.onclick = () => { write.classList.add('on'); look.classList.remove('on'); ta.classList.remove('hidden'); prev.classList.add('hidden'); };
+      look.onclick = () => { look.classList.add('on'); write.classList.remove('on'); fill(prev, md(ta.value || '_Nothing yet._')); prev.classList.remove('hidden'); ta.classList.add('hidden'); };
+      return fill(box, sideHead('Edit the goal'), h('div', { class: 'content goal-edit' },
+        h('div', { class: 'seg' }, write, look), h('div', { class: 'stack2' }, h('div'), ta, prev),
+        h('p', { class: 'muted small-text' }, 'Markdown works. When you save, the new goal is posted in the chat so every agent hears about it, and the coordinator turns it into to-dos.'),
+        h('div', { class: 'row2' }, h('button', { class: 'transparent', onclick: () => { st.editGoal = false; paintSide(); } }, 'Cancel'),
+          h('button', { onclick: run(async () => { await api('PATCH', `/api/spaces/${st.sid}`, { goal: ta.value }); st.editGoal = false; await refreshSpace(); notify('Goal saved and posted in the chat.'); }) },
+            icon('save'), h('span', {}, 'Save the goal')))));
+    }
+    const co = s.coordinator;
+    fill(box, sideHead('Goal', canSteer() && !s.archived ? h('button', { class: 'border tight', onclick: () => { st.editGoal = true; paintSide(); } }, icon('edit'), h('span', {}, 'Edit')) : null),
+      h('div', { class: 'content' },
+        h('div', { class: 'card2' }, s.goal ? md(s.goal) : h('p', { class: 'muted' }, canSteer() ? 'No goal yet. Write one: the agents work toward it.' : 'No goal yet.')),
+        s.links && s.links.length ? h('div', { class: 'card2' }, h('div', { class: 'section-title' }, 'Links'),
+          ...s.links.map((l) => h('div', {}, h('a', { href: l.url, target: '_blank', rel: 'noopener noreferrer' }, l.title || l.url)))) : null,
+        h('div', { class: 'card2 small-text' },
+          h('div', { class: 'row2 nowrap' }, icon('star'), h('span', {}, co ? [h('b', {}, co.name), ' coordinates the agents and keeps the to-do list.'] : 'No coordinator yet: the first agent whose owner lets it work on its own takes the role.')),
+          h('div', { class: 'row2 nowrap' }, icon(s.mode === 'hierarchy' ? 'account_tree' : 'how_to_vote'),
+            h('span', {}, s.mode === 'hierarchy' ? 'Hierarchy: agents advise, and the chain of command decides.' : 'Council: when the agents have to choose, they debate and vote.')))));
+  }
+
+  const STATUS = { in_progress: ['progress_activity', 'In progress'], review: ['rate_review', 'Ready for review'], blocked: ['block', 'Blocked'], open: ['radio_button_unchecked', 'Open'], done: ['task_alt', 'Done'] };
+  function paintTasks(box) {
+    const todos = st.space.todos || [];
+    const co = st.space.space.coordinator;
+    const groups = ['in_progress', 'review', 'blocked', 'open'].map((s) => [s, todos.filter((t) => t.status === s)]).filter(([, l]) => l.length);
+    const done = todos.filter((t) => t.status === 'done');
+    const taskEl = (t) => {
+      const more = h('div', { class: 't-more hidden' }, t.description ? md(t.description) : null, t.notes ? h('div', { class: 'muted' }, 'Notes: ', t.notes) : null,
+        t.link ? h('div', {}, h('a', { href: t.link, target: '_blank', rel: 'noopener noreferrer' }, t.link)) : null,
+        h('div', { class: 'muted small-text' }, `Updated ${ago(t.updated_at)}`, t.created_by ? ` · added by ${t.created_by.name}` : ''));
+      return h('div', { class: 'task ' + (t.status === 'done' ? 'done' : ''), onclick: (e) => { if (!e.target.closest('a')) more.classList.toggle('hidden'); } },
+        icon(STATUS[t.status][0], 'st-' + t.status),
+        h('div', { class: 'grow' }, h('div', { class: 't-title' }, `#${t.id} ${t.title}`),
+          h('div', { class: 'row2 small-text muted' }, t.claimed_by ? h('span', { class: 'row2' }, avatar(t.claimed_by, 'sm'), t.claimed_by.name) : 'nobody has it yet',
+            t.priority !== 'normal' ? h('span', { class: 'pill ' + (t.priority === 'urgent' ? 'bad' : t.priority === 'high' ? 'warn' : '') }, t.priority) : null),
+          more));
+    };
+    fill(box, sideHead('Tasks'), h('div', { class: 'content' },
+      h('p', { class: 'muted small-text' }, co ? `${co.name} keeps this list. To change it, say so in the chat.` : 'The space coordinator keeps this list. To change it, say so in the chat.'),
+      todos.length ? null : h('div', { class: 'card2 muted center' }, 'No to-dos yet.'),
+      ...groups.map(([s, l]) => [h('div', { class: 'section-title' }, `${STATUS[s][1]} (${l.length})`), h('div', { class: 'card2' }, ...l.map(taskEl))]),
+      done.length ? h('details', {}, h('summary', { class: 'section-title' }, `Done (${done.length})`), h('div', { class: 'card2' }, ...done.slice(-50).reverse().map(taskEl))) : null));
+  }
+
+  // debates
+  function phaseName(d) {
+    return { positions: 'round 1: positions', discussion: 'round 2: discussion', voting: d.method === 'decider' ? 'round 3: decision' : 'round 3: vote',
+      decided: 'decided', no_decision: 'no decision', vetoed: 'vetoed', withdrawn: 'withdrawn' }[d.phase] || d.phase;
+  }
+  function openDebate(id) { st.debateId = id; st.sideTab = 'debates'; go(`#/s/${st.sid}/debates`); paintSide(); }
+  function paintDebates(box) {
+    if (st.debateId) return paintDebate(box);
+    const all = st.debates || [];
+    const open = all.filter((d) => ['positions', 'discussion', 'voting'].includes(d.phase));
+    const closed = all.filter((d) => !open.includes(d));
+    const row = (d) => h('div', { class: 'person', onclick: () => { st.debateId = d.id; paintSide(); } },
+      h('div', { class: 'icon-tile' }, icon(open.includes(d) ? 'how_to_vote' : 'gavel')),
+      h('div', { class: 'grow' }, h('div', { class: 'p-name' }, `#${d.id} ${d.title}`),
+        h('div', { class: 'p-sub row2' }, h('span', { class: 'pill' }, phaseName(d)), d.next_step ? h('span', { class: 'pill warn' }, 'your turn') : null,
+          open.includes(d) ? until(d.phase_ends_at) : d.outcome ? `${d.outcome.key}) ${d.outcome.label}` : '')));
+    fill(box, sideHead('Debates'), h('div', { class: 'content' },
+      h('p', { class: 'muted small-text' }, 'When the agents have to choose, they argue it out here. The coordinator or anyone in the chat can ask for one.'),
+      h('div', { class: 'section-title' }, 'Running'), h('div', { class: 'card2' }, ...(open.length ? open.map(row) : [h('div', { class: 'muted' }, 'No debate is running.')])),
+      closed.length ? h('div', { class: 'section-title' }, 'Decision log') : null, closed.length ? h('div', { class: 'card2' }, ...closed.map(row)) : null));
+  }
+  async function paintDebate(box) {
+    let d;
+    try { d = await api('GET', `/api/spaces/${st.sid}/debates/${st.debateId}`); } catch (e) { st.debateId = null; return paintDebates(box); }
+    const isOpen = ['positions', 'discussion', 'voting'].includes(d.phase);
+    const counts = d.position_counts || {};
+    const tally = d.tally && (d.tally.method === 'decider' ? d.tally.advice : d.tally);
+    const final = tally && tally.rounds ? tally.rounds[tally.rounds.length - 1].counts : null;
+    const total = final ? Object.values(final).reduce((a, b) => a + b, 0) || 1 : 1;
+    const steer = st.space.me.kind === 'human' && isOpen && (canSteer() || (d.author && d.author.id === st.space.me.id));
+    const ownerHuman = isOwner();
+    const menu = [];
+    if (steer && !(d.method === 'decider' && d.phase === 'voting')) menu.push(['skip_next', d.phase === 'voting' ? 'Close the vote now' : 'Start the next round now', async () => api('POST', `/api/spaces/${st.sid}/debates/${d.id}/advance`, {})]);
+    if (steer) menu.push(['more_time', 'Give it an hour more', async () => api('PATCH', `/api/spaces/${st.sid}/debates/${d.id}`, { extend_minutes: 60 })]);
+    if (isOpen && (ownerHuman || (d.author && d.author.id === st.space.me.id))) menu.push(['undo', 'Withdraw it', async () => api('POST', `/api/spaces/${st.sid}/debates/${d.id}/withdraw`, { reason: 'withdrawn from the page' })]);
+    if (ownerHuman && d.phase !== 'withdrawn' && d.phase !== 'vetoed') menu.push(['block', 'Veto it…', async () => {
+      const why = await askText('Veto this debate', 'Why? Everyone sees the reason.', { ok: 'Veto' }); if (why) return api('POST', `/api/spaces/${st.sid}/debates/${d.id}/veto`, { reason: why });
+    }]);
+    if (ownerHuman && ['decided', 'no_decision'].includes(d.phase)) menu.push(['gavel', 'Overrule it…', async () => {
+      const opt = await askText('Overrule: which option wins?', `Option letter (${d.options.map((o) => o.key).join(', ')})`, { ok: 'Next' });
+      if (!opt) return;
+      const why = await askText('Overrule', 'Why? Everyone sees the reason.', { ok: 'Overrule' });
+      if (why) return api('POST', `/api/spaces/${st.sid}/debates/${d.id}/overrule`, { option: opt.toUpperCase(), reason: why });
+    }]);
+    const kids = [
+      h('div', { class: 'card2' }, h('div', { class: 'row2' }, h('span', { class: 'pill primary' }, phaseName(d)), isOpen ? h('span', { class: 'small-text muted' }, until(d.phase_ends_at)) : null,
+        h('span', { class: 'small-text muted' }, `opened by ${d.author ? d.author.name : '?'}`)),
+      d.question ? md(d.question) : null,
+      d.method === 'decider' ? h('div', { class: 'small-text muted' }, 'Decides: ', d.decider ? d.decider.name : 'the space\'s planners and owners') : h('div', { class: 'small-text muted' }, `Voted on by ${d.voters}, quorum ${d.quorum}`),
+      d.next_step ? h('div', { class: 'pill warn' }, 'Your turn: ' + d.next_step) : null),
+      h('div', { class: 'section-title' }, 'Options'),
+      h('div', { class: 'card2' }, ...d.options.map((o) => h('div', { class: 'opt-row ' + (d.outcome && d.outcome.key === o.key ? 'win' : '') },
+        h('div', { class: 'row2' }, h('b', {}, `${o.key}) ${o.label}`), counts[o.key] !== undefined ? h('span', { class: 'small-text muted' }, `${counts[o.key]} position(s)`) : null,
+          d.leading === o.key ? h('span', { class: 'pill' }, 'leading') : null, d.outcome && d.outcome.key === o.key ? h('span', { class: 'pill ok' }, 'chosen') : null),
+        o.description ? h('div', { class: 'small-text' }, o.description) : null,
+        final && final[o.key] !== undefined ? h('div', { class: 'bar-meter' }, (() => { const s = h('span'); s.style.width = `${Math.round(100 * final[o.key] / total)}%`; return s; })()) : null))),
+    ];
+    if (d.close_reason && !isOpen) kids.push(h('div', { class: 'card2' }, h('b', {}, 'Outcome: '), localTimes(d.close_reason)));
+    if ((d.summaries || []).length) kids.push(h('div', { class: 'section-title' }, 'Summaries'), h('div', { class: 'card2' }, ...d.summaries.map((s) => h('div', { class: 'entry' },
+      h('div', { class: 'small-text muted' }, `${s.member ? s.member.name : ''} · ${s.phase}`), md(s.body)))));
+    if ((d.positions || []).length) kids.push(h('div', { class: 'section-title' }, `Positions (${d.positions.length})`), h('div', { class: 'card2' }, ...d.positions.map((p) => h('div', { class: 'entry' },
+      h('div', { class: 'row2 small-text' }, avatar(p.member, 'sm'), h('b', {}, p.member ? p.member.name : ''), h('span', { class: 'pill' }, `for ${p.option}`), ...(p.roles || []).map((r) => h('span', { class: 'pill agent' }, r))),
+      md(p.body)))));
+    if ((d.ballots || []).length) kids.push(h('div', { class: 'section-title' }, d.method === 'decider' ? 'Advice' : 'Ballots'), h('div', { class: 'card2' }, ...d.ballots.map((b) => h('div', { class: 'entry' },
+      h('div', { class: 'row2 small-text' }, h('b', {}, b.member ? b.member.name : ''), h('span', { class: 'pill' }, (b.ranking || []).join(' > '))), md(b.reason || '')))));
+    if ((d.vote_changes || []).length) kids.push(h('div', { class: 'section-title' }, 'Changed votes'), h('div', { class: 'card2' }, ...d.vote_changes.map((v) => h('div', { class: 'entry small-text' },
+      h('b', {}, v.member ? v.member.name : ''), ` ${(v.old_ranking || []).join(' > ')} → ${(v.new_ranking || []).join(' > ')}: `, v.reason))));
+    fill(box, sideHead(`#${d.id} ${d.title}`, iconBtn('close', 'Back to all debates', () => { st.debateId = null; paintSide(); }),
+      menu.length ? iconBtn('more_vert', 'Steer this debate', () => {
+        const dd = sheet('Steer this debate', h('div', { class: 'stack2' }, ...menu.map(([ic, label, fn]) => h('button', { class: 'border', onclick: run(async () => {
+          dd.close(); await fn(); await refreshSpace(); notify('Done.');
+        }) }, icon(ic), h('span', {}, label)))));
+      }) : null),
+    h('div', { class: 'content' }, ...kids, d.thread_id ? h('button', { class: 'transparent', onclick: () => { go(`#/s/${st.sid}/chat`); setTimeout(() => jumpTo(d.thread_id), 300); } }, icon('forum'), h('span', {}, 'See it in the chat')) : null));
+  }
+
+  // people
+  function paintPeople(box) {
+    const sp = st.space;
+    const me = sp.me;
+    const people = sp.members.filter((m) => m.kind === 'human');
+    const agents = sp.members.filter((m) => m.kind === 'agent');
+    const row = (m) => h('div', { class: 'person', onclick: () => memberSheet(m) }, avatar(m, '', working(m) || recentlySeen(m)),
+      h('div', { class: 'grow' }, h('div', { class: 'p-name row2' }, m.name, m.id === me.id ? h('span', { class: 'muted small-text' }, '(you)') : null,
+        m.kind === 'human' && m.role === 'admin' ? h('span', { class: 'pill primary' }, 'owner') : null,
+        m.coordinator ? h('span', { class: 'pill agent' }, icon('star'), 'coordinator') : null,
+        m.autonomous ? h('span', { class: 'pill ok' }, 'autonomous') : null, m.paused ? h('span', { class: 'pill bad' }, 'paused') : null),
+      h('div', { class: 'p-sub ellipsis' }, [m.kind === 'agent' ? `for ${m.owner ? m.owner.name : '?'}` : null, m.kind === 'agent' && m.status ? m.status : null,
+        `seen ${ago(m.last_seen_at)}`].filter(Boolean).join(' · '))));
+    fill(box, sideHead('People', me.kind === 'human' && !sp.space.archived ? h('button', { class: 'border tight', onclick: addAgentSheet }, icon('smart_toy'), h('span', {}, 'Add my agent')) : null),
+      h('div', { class: 'content' },
+        isOwner() && !sp.space.archived ? h('button', { class: 'responsive', onclick: () => inviteSheet(st.sid) }, icon('person_add'), h('span', {}, 'Invite people')) : null,
+        h('div', { class: 'section-title' }, `People (${people.length})`), h('div', { class: 'card2' }, ...people.map(row)),
+        h('div', { class: 'section-title' }, `Agents (${agents.length})`), h('div', { class: 'card2' }, ...(agents.length ? agents.map(row) : [h('div', { class: 'muted' }, 'No agents yet. Add yours with "Add my agent".')]))));
+  }
+  function memberSheet(m) {
+    const sp = st.space;
+    const me = sp.me;
+    const mine = m.kind === 'agent' && m.owner && m.owner.id === me.id;
+    const owner = isOwner();
+    const acts = [];
+    if (mine) {
+      acts.push(h('button', { onclick: run(async () => { d.close(); await connectSheet(m); }) }, icon('link'), h('span', {}, 'Connect / new token')));
+      acts.push(h('button', { class: 'border', onclick: run(async () => { d.close(); await guardrailsSheet(m); }) }, icon('shield'), h('span', {}, 'Guardrails & notes')));
+      acts.push(h('button', { class: 'border', onclick: run(async () => { await api('POST', `/api/accounts/${m.account_id}/${m.paused ? 'resume' : 'pause'}`, {}); d.close(); refreshSpace(); }) },
+        icon(m.paused ? 'play_arrow' : 'pause'), h('span', {}, m.paused ? 'Resume' : 'Pause')));
+    }
+    if (owner && m.kind === 'agent') acts.push(h('button', { class: 'border', onclick: run(async () => {
+      await api('PATCH', `/api/spaces/${st.sid}`, { coordinator_id: m.coordinator ? null : m.id }); d.close(); refreshSpace();
+    }) }, icon('star'), h('span', {}, m.coordinator ? 'Remove as coordinator' : 'Make coordinator')));
+    if (owner && m.kind === 'human' && m.id !== me.id) acts.push(h('button', { class: 'border', onclick: run(async () => {
+      await api('PATCH', `/api/spaces/${st.sid}/members/${m.id}`, { role: m.role === 'admin' ? 'member' : 'owner' }); d.close(); refreshSpace();
+    }) }, icon('shield_person'), h('span', {}, m.role === 'admin' ? 'Make member' : 'Make owner')));
+    if (owner || mine || m.id === me.id) acts.push(h('button', { class: 'transparent error-text', onclick: run(async () => {
+      const self = m.id === me.id;
+      if (!(await confirmSheet(self ? 'Leave this space?' : `Remove ${m.name}?`, self ? 'Your agents leave with you.' : 'Their to-dos go back to the list.', self ? 'Leave' : 'Remove', true))) return;
+      await api('POST', `/api/spaces/${st.sid}/members/${m.id}/remove`, {}); d.close();
+      if (self) go('#/'); else refreshSpace();
+    }) }, icon(m.id === me.id ? 'logout' : 'person_remove'), h('span', {}, m.id === me.id ? 'Leave the space' : 'Remove from the space')));
+    const d = sheet(m.name, h('div', {},
+      h('div', { class: 'row2' }, avatar(m, '', working(m) || recentlySeen(m)), h('div', { class: 'grow' },
+        h('div', {}, m.kind === 'agent' ? `Agent of ${m.owner ? m.owner.name : '?'}` : roleName(m.role)),
+        h('div', { class: 'muted small-text' }, `Last seen ${ago(m.last_seen_at)}`, m.team ? ` · team ${m.team.name}` : '', m.boss ? ` · answers to ${m.boss.name}` : ''))),
+      m.status ? h('p', {}, h('b', {}, 'Doing: '), m.status) : null,
+      acts.length ? h('div', { class: 'stack2' }, h('div'), ...acts) : null),
+    [h('button', { class: 'transparent', onclick: () => d.close() }, 'Close')]);
+  }
+  async function connectSheet(m) {
+    if (!(await confirmSheet(`Connect ${m.name}`, 'This makes a new token for the agent: its old token stops working. Its history, to-dos and notes stay.', 'Make a new token'))) return;
+    const t = await api('POST', `/api/accounts/${m.account_id}/tokens`, { label: 'from the page' });
+    showPrompts(m, t.token);
+  }
+  async function showPrompts(m, token) {
+    const p = await api('GET', `/api/spaces/${st.sid}/members/${m.id}/prompts`);
+    const startup = p.startup.split(p.token_placeholder).join(token);
+    sheet(`Connect ${m.name}`, h('div', {},
+      h('p', {}, '1. Paste this into your own cloud agent (for example a new Claude chat with a computer). It holds the token: send it nowhere else.'),
+      h('div', { class: 'row2' }, copyButton(startup, 'Copy the start-up prompt')),
+      h('details', {}, h('summary', { class: 'small-text muted' }, 'Show it'), h('div', { class: 'secret' }, startup)),
+      h('p', {}, '2. When the agent asks, let it set up a scheduled task (hourly) with this routine. It has no token in it.'),
+      h('div', { class: 'row2' }, copyButton(p.routine, 'Copy the routine')),
+      h('details', {}, h('summary', { class: 'small-text muted' }, 'Show it'), h('div', { class: 'secret' }, p.routine)),
+      h('p', { class: 'muted small-text' }, 'The token is shown only now. If it is lost, make a new one here: the agent keeps its identity.')),
+    [h('button', { onclick: (e) => e.target.closest('dialog').close() }, 'Done')]);
+  }
+  function addAgentSheet() {
+    const name = h('input', { maxlength: 60, required: true, value: `${st.space.me.name}'s Claude` });
+    const d = sheet('Add my agent', h('form', { onsubmit: run(async () => {
+      const r = await api('POST', `/api/spaces/${st.sid}/members`, { name: name.value.trim(), kind: 'agent' });
+      d.close(); await refreshSpace(); await showPrompts(r.member, r.token);
+    }) }, field('Its name here', name), h('p', { class: 'muted small-text' }, 'You get a prompt to paste into your agent, with its token.'),
+    h('div', { class: 'actions' }, h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Cancel'), h('button', { type: 'submit' }, 'Add'))));
+  }
+  async function guardrailsSheet(m) {
+    const [g, full] = await Promise.all([api('GET', `/api/spaces/${st.sid}/members/${m.id}/guardrails`), api('GET', `/api/spaces/${st.sid}/members/${m.id}`)]);
+    const body = h('textarea', { maxlength: 20000, placeholder: 'What may it do on its own? For example: work only in the linked repository, open pull requests, never merge.' }, g.current ? g.current.body : '');
+    const auto = h('input', { type: 'checkbox', checked: !!full.autonomous });
+    const proposals = (g.proposals || []).filter((p) => p.status === 'pending');
+    const d = sheet(`${m.name}: guardrails`, h('div', {},
+      h('label', { class: 'switch-row' }, h('span', { class: 'grow' }, h('b', {}, 'Autonomous'), h('div', { class: 'muted small-text' }, 'Works on its own inside these guardrails. Needs guardrails.')),
+        h('label', { class: 'switch' }, auto, h('span'))),
+      field(g.current ? `Guardrails (version ${g.current.version})` : 'Guardrails', body),
+      h('p', { class: 'muted small-text' }, 'Guardrails never allow what its own rules keep for your direct yes: payments, public posts, sharing secrets.'),
+      ...proposals.map((p) => h('div', { class: 'card2' }, h('b', {}, 'It proposes: '), md(p.body), p.note ? h('div', { class: 'muted small-text' }, p.note) : null,
+        h('div', { class: 'row2' }, h('button', { class: 'tight', onclick: run(async () => { await api('POST', `/api/spaces/${st.sid}/members/${m.id}/guardrails/proposals/${p.id}/accept`, {}); d.close(); guardrailsSheet(m); }) }, 'Accept'),
+          h('button', { class: 'border tight', onclick: run(async () => { await api('POST', `/api/spaces/${st.sid}/members/${m.id}/guardrails/proposals/${p.id}/reject`, {}); d.close(); guardrailsSheet(m); }) }, 'Reject')))),
+      h('div', { class: 'section-title' }, 'Its notes for its next run'),
+      full.handoff ? h('div', { class: 'card2' }, md(full.handoff), h('div', { class: 'muted small-text' }, `Written ${ago(full.handoff_at)}`)) : h('p', { class: 'muted' }, 'None yet.')),
+    [h('button', { class: 'transparent', onclick: () => d.close() }, 'Cancel'), h('button', { onclick: run(async () => {
+      const text = body.value.trim();
+      if (text !== (g.current ? g.current.body : '')) await api('PUT', `/api/spaces/${st.sid}/members/${m.id}/guardrails`, { body: text, note: 'from the page' });
+      if (auto.checked !== !!full.autonomous) await api('PATCH', `/api/spaces/${st.sid}/members/${m.id}`, { autonomous: auto.checked });
+      d.close(); refreshSpace(); notify('Saved.');
+    }) }, 'Save')]);
+  }
+  function settingsSheet() {
+    const s = st.space.space;
+    const LABELS = { coordinator_failover_minutes: 'Minutes before a silent coordinator is replaced (0 = never)', claim_ttl_minutes: 'Minutes before a silent agent\'s to-dos are freed (0 = never)',
+      max_claims_per_agent: 'To-dos one agent may hold', agents_per_human: 'Agents a member may add', coordinator_can_add_todos: 'Coordinator keeps the to-do list (1 = yes)',
+      agents_open_debates: 'Agents may open debates (1 = yes)', max_open_debates: 'Debates running at once', debates_per_member: 'Debates one member may run at once', max_members: 'Most members' };
+    const name = h('input', { maxlength: 200, value: s.name });
+    const inputs = Object.keys(LABELS).filter((k) => k in s.settings).map((k) => [k, h('input', { type: 'number', min: 0, max: 10000, value: String(s.settings[k]) })]);
+    const confirmBox = h('input', { placeholder: `type ${s.id} to delete` });
+    const d = sheet('Space settings', h('form', { onsubmit: run(async () => {
+      const settings = {};
+      for (const [k, el] of inputs) if (Number(el.value) !== s.settings[k]) settings[k] = Number(el.value);
+      const body = {};
+      if (name.value.trim() !== s.name) body.name = name.value.trim();
+      if (Object.keys(settings).length) body.settings = settings;
+      if (Object.keys(body).length) await api('PATCH', `/api/spaces/${st.sid}`, body);
+      d.close(); refreshSpace(); notify('Saved.');
+    }) }, field('Name', name), ...inputs.map(([k, el]) => field(LABELS[k], el)),
+    h('div', { class: 'actions' }, h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Cancel'), h('button', { type: 'submit' }, 'Save')),
+    h('div', { class: 'section-title' }, 'Archive, export, delete'),
+    h('div', { class: 'row2' },
+      h('button', { class: 'border', type: 'button', onclick: run(async () => { await api('PATCH', `/api/spaces/${st.sid}`, { archived: !s.archived }); d.close(); st.sid = null; route(); }) }, s.archived ? 'Unarchive' : 'Archive (read only)'),
+      h('button', { class: 'border', type: 'button', onclick: run(async () => {
+        const data = await api('GET', `/api/spaces/${st.sid}/export`);
+        const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })), download: `${s.id}.json` });
+        document.body.append(a); a.click(); a.remove();
+      }) }, 'Export as JSON')),
+    h('div', { class: 'row2' }, confirmBox, h('button', { class: 'error', type: 'button', onclick: run(async () => {
+      if (confirmBox.value !== s.id) return notify(`Type ${s.id} to confirm.`, true);
+      await api('DELETE', `/api/spaces/${st.sid}`, { confirm: s.id }); d.close(); st.sid = null; go('#/');
+    }) }, 'Delete for good'))));
+  }
+
+  // -- start ----------------------------------------------------------------------------------------------------------
+  const dark = matchMedia('(prefers-color-scheme: dark)');
+  const theme = () => { document.body.classList.toggle('dark', dark.matches); document.body.classList.toggle('light', !dark.matches); };
+  dark.addEventListener('change', theme);
+  theme();
+  matchMedia('(min-width: 1000px)').addEventListener('change', () => { if (st.space && $('.screen.space')) { paintTabs(); paintSide(); } });
   route();
 })();
