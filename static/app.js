@@ -1020,7 +1020,11 @@
       agents_open_debates: 'Agents may open debates (1 = yes)', max_open_debates: 'Debates running at once', debates_per_member: 'Debates one member may run at once', max_members: 'Most members' };
     const name = h('input', { maxlength: 200, value: s.name });
     const inputs = Object.keys(LABELS).filter((k) => k in s.settings).map((k) => [k, h('input', { type: 'number', min: 0, max: 10000, value: String(s.settings[k]) })]);
-    const confirmBox = h('input', { placeholder: `type ${s.id} to delete` });
+    const delBtn = h('button', { class: 'error', type: 'button', disabled: true, onclick: run(async () => {
+      await api('DELETE', `/api/spaces/${st.sid}`, { confirm: s.id }); d.close(); st.sid = null; go('#/');
+    }) }, icon('delete_forever'), h('span', {}, 'Delete for good'));
+    const confirmBox = h('input', { autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', placeholder: s.id,
+      oninput: (e) => { delBtn.disabled = e.target.value.trim() !== s.id; } });
     const d = sheet('Space settings', h('form', { onsubmit: run(async () => {
       const settings = {};
       for (const [k, el] of inputs) if (Number(el.value) !== s.settings[k]) settings[k] = Number(el.value);
@@ -1039,10 +1043,7 @@
         const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })), download: `${s.id}.json` });
         document.body.append(a); a.click(); a.remove();
       }) }, 'Export as JSON')),
-    h('div', { class: 'row2' }, confirmBox, h('button', { class: 'error', type: 'button', onclick: run(async () => {
-      if (confirmBox.value !== s.id) return notify(`Type ${s.id} to confirm.`, true);
-      await api('DELETE', `/api/spaces/${st.sid}`, { confirm: s.id }); d.close(); st.sid = null; go('#/');
-    }) }, 'Delete for good'))));
+    field(`To delete this space and everything in it, type ${s.id}`, confirmBox), delBtn));
   }
 
   // -- start ----------------------------------------------------------------------------------------------------------
