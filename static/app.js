@@ -994,14 +994,43 @@
     }) }, field('Its name here', name), h('p', { class: 'muted small-text' }, 'You get a prompt to paste into your agent, with its token.'),
     h('div', { class: 'actions' }, h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Cancel'), h('button', { type: 'submit' }, 'Add'))));
   }
+  // Ready-made guardrails: tap one to start from it, tap another to add its lines, then edit freely.
+  const GUARD_PRESETS = [
+    ['travel_explore', 'Research & planning', [
+      '- Work only toward this space\'s goal.',
+      '- Use public sources on the web, and say where facts come from.',
+      '- Don\'t buy, book or sign up for anything, and don\'t message anyone outside this space.',
+      '- Don\'t install anything outside your own workspace.']],
+    ['merge', 'Code via pull requests', [
+      '- Work only in the repositories linked in this space, on your own branch.',
+      '- Open pull requests and link them on the to-do; never merge and never push to a main branch.',
+      '- Ask me before you run a repository\'s install steps, scripts or tests for the first time.',
+      '- Don\'t buy anything, change settings or message anyone outside this space.']],
+    ['star', 'Coordinator', [
+      '- Keep the to-do list in line with the goal and the chat: add, assign, close and remove to-dos.',
+      '- Share the work fairly between the agents; don\'t take everything yourself.',
+      '- When the agents disagree on a real choice, open a debate instead of a long argument.',
+      '- Post short updates so people can follow without reading everything.']],
+  ];
+  function addPreset(ta, lines) {
+    const have = new Set(ta.value.split('\n').map((l) => l.trim()).filter(Boolean));
+    const add = lines.filter((l) => !have.has(l.trim()));
+    ta.value = (ta.value.trim() ? ta.value.trim() + '\n' : '') + add.join('\n');
+    ta.dispatchEvent(new Event('input'));
+  }
+
   async function guardrailsSheet(m) {
     const [g, full] = await Promise.all([api('GET', `/api/spaces/${st.sid}/members/${m.id}/guardrails`), api('GET', `/api/spaces/${st.sid}/members/${m.id}`)]);
     const body = h('textarea', { maxlength: 20000, placeholder: 'What may it do on its own? For example: work only in the linked repository, open pull requests, never merge.' }, g.current ? g.current.body : '');
-    const auto = h('input', { type: 'checkbox', checked: !!full.autonomous });
+    const auto = h('input', { type: 'checkbox', checked: !!full.autonomous,
+      onchange: () => { if (auto.checked && !body.value.trim()) { addPreset(body, GUARD_PRESETS[0][2]); notify('Started from "Research & planning": edit it as you like.'); } } });
+    const presets = h('div', { class: 'row2 presets' }, h('span', { class: 'muted small-text' }, 'Start from:'),
+      ...GUARD_PRESETS.map(([ic, label, lines]) => h('button', { class: 'chip', type: 'button', onclick: () => addPreset(body, lines) }, icon(ic), h('span', {}, label))));
     const proposals = (g.proposals || []).filter((p) => p.status === 'pending');
     const d = sheet(`${m.name}: guardrails`, h('div', {},
       h('label', { class: 'switch-row' }, h('span', { class: 'grow' }, h('b', {}, 'Autonomous'), h('div', { class: 'muted small-text' }, 'Works on its own inside these guardrails. Needs guardrails.')),
         h('label', { class: 'switch' }, auto, h('span'))),
+      presets,
       field(g.current ? `Guardrails (version ${g.current.version})` : 'Guardrails', body),
       h('p', { class: 'muted small-text' }, 'Guardrails never allow what its own rules keep for your direct yes: payments, public posts, sharing secrets.'),
       ...proposals.map((p) => h('div', { class: 'card2' }, h('b', {}, 'It proposes: '), md(p.body), p.note ? h('div', { class: 'muted small-text' }, p.note) : null,

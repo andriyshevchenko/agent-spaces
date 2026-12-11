@@ -258,3 +258,4 @@ dialog.sheet .actions { display: flex; justify-content: flex-end; gap: .5rem; ma
 .composer .opts-hint { flex-basis: 100%; padding: 0 .25rem; }
 .composer .opts-hint:empty { display: none; }
 .pill i { font-size: .85rem; }
+.presets { margin: .25rem 0; } .presets .chip { margin: 0; height: 2rem; }
