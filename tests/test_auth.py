@@ -247,6 +247,11 @@ class TestPasskeys(Base):
         b.ok("POST", "/api/auth/logout", {"everywhere": True})
         self.assertEqual(other.st("GET", "/api/me"), 401)
 
+    def test_code_with_ses_and_spc_inside_words_is_fine(self):
+        self.alice.ok("POST", self.S + "/messages", {"body": "def test_cases_with_long_names(): pass  # uses_somethinglonger"})
+        self.assertEqual(self.alice.st("POST", self.S + "/messages", {"body": "ses_" + "a" * 30}), 422)
+        self.assertEqual(self.alice.st("POST", self.S + "/messages", {"body": "token=spc_" + "a" * 30}), 422)
+
     def test_without_an_origin_passkeys_are_off(self):
         self.srv.origin = None
         self.assertFalse(Client(self.base).ok("GET", "/api/auth/config")["passkeys"])

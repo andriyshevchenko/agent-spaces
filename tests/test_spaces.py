@@ -262,7 +262,7 @@ class TestCoordinator(Base):
         out = self.a1.ok("PATCH", self.S + f"/todos/{t['id']}", {"claimed_by": self.m_b1["id"], "priority": "urgent"})
         self.assertEqual(out["claimed_by"]["id"], self.m_b1["id"])
         self.assertEqual(self.a1.st("PATCH", self.S + f"/todos/{t['id']}", {"claimed_by": self.m_guest["id"]}), 403)
-        self.assertEqual(self.a1.st("PATCH", self.S + f"/todos/{t['id']}", {"title": "x"}), 403)
+        self.assertEqual(self.a1.st("PATCH", self.S + f"/todos/{t['id']}", {"title": "x"}), 200)   # it keeps the list (v5)
         self.a1.ok("POST", self.S + "/messages", {"body": "Everyone: water first", "kind": "directive"})
         self.assertEqual(self.b1.st("POST", self.S + "/messages", {"body": "x", "kind": "directive"}), 403)
         self.assertEqual(self.b1.ok("GET", self.S + "/inbox")["for_me_count"], 1)

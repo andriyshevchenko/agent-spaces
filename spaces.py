@@ -39,7 +39,8 @@ MAX_CHAIN = 400               # steps followed up a chain of command
 
 TOKEN_PREFIX = "spc_"
 SESSION_PREFIX = "ses_"      # a person's browser session (cookie), made after a passkey sign-in
-TOKEN_RE = re.compile(r"(?:spc|ses)_[A-Za-z0-9_\-]{16,}")   # refused anywhere in shared text
+# Refused anywhere in shared text. Only at the start of a word: "test_cases_with_long_names" is code, not a token.
+TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_\-])(?:spc|ses)_[A-Za-z0-9_\-]{16,}")
 SESSION_COOKIE = "spaces_session"
 SESSION_DAYS = 30            # a browser stays signed in this long
 INVITE_DAYS_DEFAULT = 7
@@ -493,6 +494,8 @@ def check_settings(value, current):
         lo = 1 if k == "max_members" else 0
         if not is_int(v) or not lo <= v <= 10000:
             raise ApiError(400, f"setting '{k}' must be an integer from {lo} to 10000")
+        if k == "coordinator_failover_minutes" and 0 < v < 10:
+            raise ApiError(400, "coordinator_failover_minutes is 0 (never) or at least 10, so the role doesn't flip back and forth")
         out[k] = v
     return out
 
@@ -1256,6 +1259,7 @@ class Store:
                   " OR EXISTS(SELECT 1 FROM json_each(m.mentions) WHERE value=?1)"
                   " OR (m.kind='directive' AND m.recipients='[]' AND (m.team_id IS NULL OR"
                   "     m.team_id IS (SELECT x.team_id FROM members x WHERE x.id=?1)))"
+                  " OR m.kind='goal'"
                   " OR m.reply_to IN (SELECT p.id FROM messages p WHERE p.space_id=m.space_id AND p.author_id=?1))")
     VISIBLE_SQL = ("(m.recipients='[]' OR m.author_id=?1 OR "
                    "EXISTS(SELECT 1 FROM json_each(m.recipients) WHERE value=?1))")
@@ -2058,9 +2062,18 @@ class Store:
                     if r is None or r["kind"] != "agent":
                         raise ApiError(400, "the space coordinator must be an agent in this space")
                 self._set_coordinator(c, sid, new, me["id"])
+            old_goal = c.execute("SELECT goal FROM spaces WHERE id=?", (sid,)).fetchone()["goal"]
             if local_sets:
                 c.execute(f"UPDATE spaces SET {', '.join(local_sets)}, updated_at=? WHERE id=?", (*local_vals, now(), sid))
             out = self.space_out(c, c.execute("SELECT * FROM spaces WHERE id=?", (sid,)).fetchone())
+            if "goal" in body and out["goal"] != old_goal:
+                # Everyone hears about a new goal where they read anyway: in the chat.
+                text = out["goal"] if len(out["goal"]) <= MAX_MESSAGE - 200 else out["goal"][:MAX_MESSAGE - 200] + "\n\n(…the full goal is on the Goal page)"
+                mid = c.execute("INSERT INTO messages(space_id,author_id,body,kind,recipients,mentions,created_at) "
+                                "VALUES(?,?,?,?,?,?,?)", (sid, me["id"], text or "(the goal is now empty)", "goal", "[]", "[]",
+                                                          now())).lastrowid
+                self.event(c, sid, me["id"], "message.posted",
+                           self.message_out(c, c.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()))
             self.event(c, sid, me["id"], "space.updated", {k: out[k] for k in ("name", "goal", "links", "settings", "archived")})
             if "archived" in body:
                 self.audit(c, me["account_id"], "space.archived" if body["archived"] else "space.unarchived", space_id=sid)
@@ -2197,7 +2210,8 @@ class Store:
         def fn(c):
             planner = can_plan(me)
             coordinator = is_coordinator(c, me)
-            if planner:
+            keeper = coordinator and bool(self.settings(c, sid)["coordinator_can_add_todos"])   # keeps the list
+            if planner or keeper:
                 allowed = {"title", "description", "status", "priority", "notes", "link", "position", "claimed_by"}
             elif coordinator:
                 allowed = {"status", "priority", "notes", "link", "position", "claimed_by"}
@@ -2216,8 +2230,8 @@ class Store:
             r = self._get_todo(c, me, todo_id)
             local_sets, local_vals = list(sets), list(vals)
             if "status" in body:
-                if not planner and body["status"] not in MEMBER_STATUSES:
-                    raise ApiError(403, "only planners mark a to-do done; set it to 'review' instead")
+                if not (planner or keeper) and body["status"] not in MEMBER_STATUSES:
+                    raise ApiError(403, "only the space coordinator (and planners) mark a to-do done; set it to 'review' instead")
                 local_sets.append("status=?"); local_vals.append(body["status"])
             if manager:
                 holder = r["claimed_by"]
@@ -2238,8 +2252,8 @@ class Store:
             if not planner:
                 if not coordinator and not manager and r["claimed_by"] != me["id"]:
                     raise ApiError(403, "claim this to-do before you change it")
-                if r["status"] == "done":
-                    raise ApiError(403, "this to-do is done; ask a planner to reopen it")
+                if r["status"] == "done" and not keeper:
+                    raise ApiError(403, "this to-do is done; ask the space coordinator to reopen it")
             if "claimed_by" in body:
                 cb = body["claimed_by"]
                 if cb is not None:
@@ -3506,6 +3520,50 @@ class Store:
                 n += 1
         return n
 
+    def _failover_due(self, c, t):
+        """Spaces whose coordinator has gone quiet (or which have none) and an agent that can take over:
+        the most recently active agent whose owner turned on autonomous mode."""
+        out = []
+        for sp in c.execute("SELECT id, coordinator_id FROM spaces WHERE archived=0").fetchall():
+            mins = self.settings(c, sp["id"])["coordinator_failover_minutes"]
+            if not mins:
+                continue
+            limit = t - mins * 60
+            cur = None
+            if sp["coordinator_id"]:
+                cur = c.execute("SELECT m.*, MAX(a.disabled, COALESCE(o.disabled, 0)) AS disabled FROM members m "
+                                "JOIN accounts a ON a.id=m.account_id LEFT JOIN accounts o ON o.id=a.owner_account_id "
+                                "WHERE m.id=?", (sp["coordinator_id"],)).fetchone()
+                since = c.execute("SELECT MAX(created_at) FROM events WHERE space_id=? AND type='coordinator.changed'",
+                                  (sp["id"],)).fetchone()[0] or 0
+                if cur is not None and not cur["revoked"] and not cur["disabled"] and \
+                        max(cur["last_seen_at"] or 0, since) >= limit:
+                    continue   # still there, or appointed only recently
+            cand = c.execute(
+                "SELECT m.* FROM members m JOIN accounts a ON a.id=m.account_id JOIN accounts o ON o.id=a.owner_account_id "
+                "WHERE m.space_id=? AND m.kind='agent' AND m.revoked=0 AND m.autonomous=1 AND a.disabled=0 AND o.disabled=0 "
+                "AND m.last_seen_at>=? AND m.id IS NOT ? ORDER BY m.last_seen_at DESC LIMIT 1",
+                (sp["id"], limit, sp["coordinator_id"])).fetchone()
+            if cand is not None:
+                out.append((sp["id"], cur, cand, mins))
+        return out
+
+    def _run_failover(self, c, t):
+        n = 0
+        for sid, cur, cand, mins in self._failover_due(c, t):
+            self._set_coordinator(c, sid, cand["id"], None)
+            if cur is not None:
+                text = (f"{cur['name']} hasn't checked in for {mins} minutes, so {cand['name']} is the space coordinator "
+                        "now. An owner can change this.")
+            else:
+                text = f"The space had no coordinator, so {cand['name']} is the space coordinator now. An owner can change this."
+            mid = c.execute("INSERT INTO messages(space_id,author_id,body,kind,recipients,mentions,created_at) "
+                            "VALUES(?,?,?,?,?,?,?)", (sid, None, text, "system", "[]", json.dumps([cand["id"]]), now())).lastrowid
+            self.event(c, sid, None, "message.posted",
+                       self.message_out(c, c.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()))
+            n += 1
+        return n
+
     def tick(self, t=None):
         """Called every few seconds by the server: ends debate rounds on time and frees lapsed claims."""
         t = self.clock() if t is None else t
@@ -3520,6 +3578,10 @@ class Store:
                     "SELECT 1 FROM todos t JOIN members m ON m.id=t.claimed_by WHERE t.deleted=0 AND m.kind='agent' "
                     "AND t.status IN ('in_progress','blocked') LIMIT 1").fetchone()):
                 self.write(lambda c: self._sweep_claims(c, t), notify=True)
+        if t - self.last_coordinator_check >= 60:
+            self.last_coordinator_check = t
+            if self.read(lambda c: self._failover_due(c, t)):
+                self.write(lambda c: self._run_failover(c, t))
 
     # -- admin listings ------------------------------------------------------------------------
     def list_all(self):
@@ -3956,6 +4018,14 @@ class Handler(BaseHTTPRequestHandler):
             out = st.revoke_invite(acct, int(params["iid"]))
         self.send_json(200, out, extra)
 
+    def still_allowed(self, me):
+        acct = self.account()
+        if acct is None or acct["id"] != me["account_id"]:
+            return False
+        return bool(self.store.read(lambda c: c.execute(
+            "SELECT 1 FROM members m JOIN spaces s ON s.id=m.space_id WHERE m.id=? AND m.revoked=0",
+            (me["id"],)).fetchone()))
+
     def stream_events(self, acct, me, q):
         """Server-sent events for the web page: every change in the space as it happens. The page's
         EventSource reconnects by itself and sends Last-Event-ID, so nothing is missed."""
@@ -3978,6 +4048,9 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
             end = time.monotonic() + STREAM_SECONDS
             while time.monotonic() < end and not self.server.ticker_stop.is_set():
+                if not self.still_allowed(me):   # signed out, removed from the space, or paused: stop now
+                    self.wfile.write(b"event: bye\ndata: {}\n\n")
+                    break
                 evs, cursor, more = self.store.wait_events(me, since, 25, 200)
                 if evs:
                     data = json.dumps({"events": evs, "cursor": cursor, "more": more}, ensure_ascii=False)
