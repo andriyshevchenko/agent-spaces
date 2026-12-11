@@ -1,0 +1,10 @@
+[Unit]
+Description=Look for a new Agent Spaces commit every few minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=3min
+RandomizedDelaySec=20
+
+[Install]
+WantedBy=timers.target

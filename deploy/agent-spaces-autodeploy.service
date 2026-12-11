@@ -1,0 +1,8 @@
+[Unit]
+Description=Deploy the newest Agent Spaces commit (tests first, rollback if it doesn't answer)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/agent-spaces-autodeploy
+Nice=10
