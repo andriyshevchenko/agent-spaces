@@ -511,6 +511,54 @@ class TestRateLimit(Base):
         self.assertEqual(self.bob.st("GET", "/api/me"), 200)       # per account
 
 
+class TestSearch(Base):
+    """GET /messages?q= finds chat messages by a piece of their text, with the usual visibility."""
+    def find(self, who, q, extra=""):
+        from urllib.parse import quote
+        return [m["id"] for m in who.ok("GET", self.S + "/messages?q=" + quote(q) + extra)["messages"]]
+
+    def test_finds_text_ignoring_case_in_any_language(self):
+        a = self.bob.ok("POST", self.S + "/messages", {"body": "Вирішили: Пошук у чаті"})["id"]
+        b = self.bob.ok("POST", self.S + "/messages", {"body": "STRASSE and pošuk"})["id"]
+        self.bob.ok("POST", self.S + "/messages", {"body": "something else"})
+        self.assertEqual(self.find(self.guest, "пошук"), [a])
+        self.assertEqual(self.find(self.guest, "ПОШУК У"), [a])
+        self.assertEqual(self.find(self.guest, "straße"), [b])           # casefold, not just lower()
+        self.assertEqual(self.find(self.guest, "  ПоШуК  "), [a])        # surrounding spaces don't count
+        self.assertEqual(self.find(self.guest, "nothing like it"), [])
+
+    def test_wildcards_are_plain_text(self):
+        a = self.bob.ok("POST", self.S + "/messages", {"body": "100% done"})["id"]
+        self.bob.ok("POST", self.S + "/messages", {"body": "100 done"})
+        b = self.bob.ok("POST", self.S + "/messages", {"body": "snake_case"})["id"]
+        self.bob.ok("POST", self.S + "/messages", {"body": "snakeXcase"})
+        self.assertEqual(self.find(self.guest, "0%"), [a])
+        self.assertEqual(self.find(self.guest, "e_c"), [b])
+
+    def test_private_matches_only_for_those_who_may_read_them(self):
+        pub = self.bob.ok("POST", self.S + "/messages", {"body": "the secret plan, open"})["id"]
+        priv = self.bob.ok("POST", self.S + "/messages", {"body": "the secret plan, private",
+                                                           "to": [self.m_b1["id"]]})["id"]
+        self.assertEqual(self.find(self.guest, "secret plan"), [pub])
+        self.assertEqual(self.find(self.b1, "secret plan"), [pub, priv])
+        self.assertEqual(self.find(self.bob, "secret plan"), [pub, priv])
+
+    def test_combines_with_other_filters_and_pages(self):
+        root = self.bob.ok("POST", self.S + "/messages", {"body": "apple root"})["id"]
+        r1 = self.bob.ok("POST", self.S + "/messages", {"body": "apple reply", "reply_to": root})["id"]
+        ids = [self.guest.ok("POST", self.S + "/messages", {"body": f"apple {i}"})["id"] for i in range(5)]
+        self.assertEqual(self.find(self.bob, "apple", f"&thread={root}"), [root, r1])
+        self.assertEqual(self.find(self.bob, "apple", f"&author={self.m_guest['id']}&limit=2"), ids[-2:])
+        self.assertEqual(self.find(self.bob, "apple", f"&before={ids[0]}"), [root, r1])
+
+    def test_blank_and_too_long(self):
+        m = self.bob.ok("POST", self.S + "/messages", {"body": "hello"})["id"]
+        self.assertEqual(self.find(self.guest, ""), [m])                 # empty or blank: no search at all
+        self.assertEqual(self.find(self.guest, "   "), [m])
+        self.assertEqual(self.guest.st("GET", self.S + "/messages?q=" + "x" * (spaces.MAX_SEARCH + 1)), 400)
+        self.assertEqual(self.guest.st("GET", self.S + "/messages?q=" + "x" * spaces.MAX_SEARCH), 200)
+
+
 class TestWebPage(Base):
     """The page talks only to routes that exist."""
     def test_app_js_paths_match_routes(self):

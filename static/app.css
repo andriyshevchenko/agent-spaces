@@ -275,3 +275,9 @@ dialog.sheet .actions { display: flex; justify-content: flex-end; gap: .5rem; ma
 .show-more { height: auto; padding: .1rem .4rem; margin: 0; font-size: .85rem; }
 .check-row { gap: .4rem; padding: .15rem 0; } .check-row i { font-size: 1.1rem; }
 .warn-card { border: 1px solid var(--error); } .warn-card a.button { text-decoration: none; }
+
+.chat-search { align-self: flex-end; }
+.search-results { display: grid; gap: .5rem; }
+.search-hit { display: grid; height: auto; text-align: start; justify-content: stretch;
+  gap: .2rem; padding: .6rem 1rem; white-space: normal; overflow-wrap: anywhere; }
+.search-hit time { font-size: .85em; }
