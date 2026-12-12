@@ -464,3 +464,20 @@ def pr_comment_review(repo, token, number, body):
         api("POST", f"/repos/{repo}/pulls/{int(number)}/reviews", token, {"event": "COMMENT", "body": body[:60000]})
     except RelayError:
         pass
+
+
+WANTED = {"contents": "write", "pull_requests": "write", "checks": "read", "statuses": "read"}
+_inst_info = {}
+
+
+def missing_permissions(app_id, pem, inst_id):
+    """What the space's workflow needs that the installation hasn't granted (asked at most every 10 minutes)."""
+    import time
+    hit = _inst_info.get((app_id, inst_id))
+    if hit and time.time() - hit[1] < 600:
+        perms = hit[0]
+    else:
+        perms = installation(app_id, pem, inst_id).get("permissions") or {}
+        _inst_info[(app_id, inst_id)] = (perms, time.time())
+    rank = {"read": 1, "write": 2}
+    return [k for k, need in WANTED.items() if rank.get(perms.get(k), 0) < rank[need]]

@@ -273,6 +273,10 @@ class TestGitHubApp(CodeBase):
         self.assertEqual(back, f"/#/s/{self.sid}/chat")
         info = self.b1.ok("GET", self.S + "/github")
         self.assertEqual((info["connected"], info["app"], info["repo"]), (True, True, "acme/garden"))
+        # an app from before reading CI: the space says what's missing and where to fix it
+        self.assertEqual(info["missing_permissions"], ["checks", "statuses"])
+        self.assertTrue(info["fix"]["app"].endswith("/settings/apps/agent-spaces-test/permissions"))
+        self.assertTrue(info["fix"]["installation"].endswith("/settings/installations/42"))
         c = sqlite3.connect(self.db)
         self.assertNotIn(b"PRIVATE KEY", repr(c.execute("SELECT * FROM github_app").fetchall()).encode())
         c.close()

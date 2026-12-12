@@ -907,7 +907,9 @@
       }
       return out;
     };
+    const blind = todos.some((t) => t.pipeline && t.pipeline.pr && !t.pipeline.merged && t.pipeline.checks === 'unknown' && t.pipeline.checks_required);
     fill(box, sideHead('Tasks'), h('div', { class: 'content' },
+      blind && isOwner() ? h('button', { class: 'border responsive', onclick: run(githubSheet) }, icon('error'), h('span', {}, 'The space can\'t see the tests: fix it in GitHub connection')) : null,
       h('p', { class: 'muted small-text' }, co ? `${co.name} keeps this list. To change it, say so in the chat.` : 'The space coordinator keeps this list. To change it, say so in the chat.'),
       todos.length ? null : h('div', { class: 'card2 muted center' }, 'No to-dos yet.'),
       ...groups.map(([s, l]) => [h('div', { class: 'section-title' }, `${STATUS[s][1]} (${l.length})`), h('div', { class: 'card2' }, ...l.map(taskEl))]),
@@ -1176,6 +1178,12 @@
       await api('PUT', `/api/spaces/${st.sid}/github`, { repo: repo.value.trim(), token: token.value.trim() });
       d.close(); notify('Connected: agents can send code now.');
     }) },
+    g.connected && g.missing_permissions && g.missing_permissions.length ? h('div', { class: 'card2 warn-card' },
+      h('div', {}, icon('error'), ' ', h('b', {}, 'GitHub needs to give the space one more permission: '), g.missing_permissions.join(', ').replace('_', ' '), '.'),
+      h('p', { class: 'small-text' }, 'Without it the space can\'t see whether the tests pass, so nothing merges. Once:'),
+      h('div', { class: 'row2' },
+        h('a', { class: 'button border', href: g.fix.app, target: '_blank', rel: 'noopener noreferrer' }, '1. Add it to the app'),
+        h('a', { class: 'button border', href: g.fix.installation, target: '_blank', rel: 'noopener noreferrer' }, '2. Accept it'))) : null,
     g.connected ? h('div', { class: 'card2' }, h('div', {}, icon('check_circle'), ' ', h('b', {}, g.repo), ` · ${g.default_branch}${g.private ? ' · private' : ''}`),
       h('div', { class: 'muted small-text' }, `${g.app ? 'Through the GitHub App' : 'Token ' + g.token_hint}, connected ${ago(g.connected_at)}${g.connected_by ? ' by ' + g.connected_by.name : ''}.`)) : null,
     h('p', { class: 'small-text' }, 'GitHub opens; choose this space\'s repository and press Install. That\'s all: no tokens. ',

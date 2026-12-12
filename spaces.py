@@ -3101,7 +3101,19 @@ class Store:
         r = self.read(lambda c: c.execute("SELECT * FROM space_github WHERE space_id=?", (me["space_id"],)).fetchone())
         if r is None:
             return {"connected": False}
+        missing, fix = [], None
+        if r["installation_id"]:
+            app = self.read(self._app)
+            if app:
+                try:
+                    missing = coderelay.missing_permissions(app["app_id"], app["pem"], r["installation_id"])
+                except coderelay.RelayError:
+                    missing = []
+                if missing:
+                    fix = {"app": f"{coderelay.GITHUB_WEB}/settings/apps/{app['slug']}/permissions",
+                           "installation": f"{coderelay.GITHUB_WEB}/settings/installations/{r['installation_id']}"}
         return {"connected": True, "repo": r["repo"], "default_branch": r["default_branch"], "private": bool(r["private"]),
+                "missing_permissions": missing, "fix": fix,
                 "token_hint": r["token_hint"], "connected_at": iso(r["connected_at"]), "app": bool(r["installation_id"]),
                 "connected_by": self.read(lambda c: self.brief(c, self._actor_in(c, me["space_id"], r["connected_by"])))}
 
