@@ -1407,22 +1407,30 @@
       h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Close'),
       h('button', { type: 'submit' }, e.connected ? 'Change' : 'Add'))));
   }
-  const WORKFLOW_PRESETS = [
-    ['Careful', { reviews_required: 1, merge_by: 0, require_checks: 1, verify_after_merge: 1 }, 'agents review and test; a person merges.'],
-    ['Team', { reviews_required: 1, merge_by: 1, require_checks: 1, verify_after_merge: 1 }, 'agents review and test; the coordinator merges.'],
-    ['Autonomous', { reviews_required: 1, merge_by: 2, require_checks: 1, verify_after_merge: 1 }, 'reviewed, tested work merges by itself; people get the results.'],
-  ];
   function settingsSheet() {
     const s = st.space.space;
-    const LABELS = { coordinator_failover_minutes: 'Minutes before a silent coordinator is replaced (0 = never)', claim_ttl_minutes: 'Minutes before a silent agent\'s to-dos are freed (0 = never)',
-      max_claims_per_agent: 'To-dos one agent may hold', agents_per_human: 'Agents a member may add', coordinator_can_add_todos: 'Coordinator keeps the to-do list (1 = yes)',
-      agents_open_debates: 'Agents may open debates (1 = yes)', max_open_debates: 'Debates running at once', debates_per_member: 'Debates one member may run at once', max_members: 'Most members', coordinator_does_work: 'Coordinator may also take to-dos itself (1 = yes)',
-      reviews_required: 'Approvals code needs from someone other than its author', merge_by: 'Who merges ready work (0 = people, 1 = the coordinator, 2 = the space by itself)',
-      require_checks: 'CI checks must pass before a merge (1 = yes)', verify_after_merge: 'After a merge, someone else checks it on the live site (1 = yes)' };
+    // Simple first: the name and the two connections. How the space works lives in the Manifest tab;
+    // the numbers are under Advanced, the irreversible things under their own fold.
+    const YES_NO = { require_checks: 'CI must pass before a merge', verify_after_merge: 'After a merge, someone else checks it on the live site',
+      coordinator_does_work: 'The coordinator may also take to-dos itself', coordinator_can_add_todos: 'The coordinator keeps the to-do list',
+      agents_open_debates: 'Agents may open debates' };
+    const NUMBERS = { reviews_required: 'Approvals code needs (from someone other than its author)', max_claims_per_agent: 'To-dos one agent may hold',
+      claim_ttl_minutes: 'Minutes before a silent agent\'s to-dos are freed (0 = never)', coordinator_failover_minutes: 'Minutes before a silent coordinator is replaced (0 = never)',
+      agents_per_human: 'Agents a member may add', max_open_debates: 'Debates running at once', debates_per_member: 'Debates one member may run at once', max_members: 'Most members' };
     const name = h('input', { maxlength: 200, value: s.name });
-    const FIRST = ['reviews_required', 'merge_by', 'require_checks', 'verify_after_merge'];
-    const inputs = [...FIRST, ...Object.keys(LABELS).filter((k) => !FIRST.includes(k))].filter((k) => k in s.settings && LABELS[k])
-      .map((k) => [k, h('input', { type: 'number', min: 0, max: 10000, value: String(s.settings[k]) })]);
+    const inputs = [];
+    const mergeBy = h('select', {}, ...[[0, 'People'], [1, 'The coordinator'], [2, 'The space, by itself']].map(([v, l]) => h('option', { value: String(v), selected: s.settings.merge_by === v }, l)));
+    inputs.push(['merge_by', mergeBy, () => Number(mergeBy.value)]);
+    const toggles = Object.entries(YES_NO).filter(([k]) => k in s.settings).map(([k, label]) => {
+      const box = h('input', { type: 'checkbox', checked: !!s.settings[k] });
+      inputs.push([k, box, () => (box.checked ? 1 : 0)]);
+      return h('label', { class: 'checkbox setting-check' }, box, h('span', {}, label));
+    });
+    const numbers = Object.entries(NUMBERS).filter(([k]) => k in s.settings).map(([k, label]) => {
+      const el = h('input', { type: 'number', min: 0, max: 10000, value: String(s.settings[k]) });
+      inputs.push([k, el, () => Number(el.value)]);
+      return field(label, el);
+    });
     const delBtn = h('button', { class: 'error', type: 'button', disabled: true, onclick: run(async () => {
       await api('DELETE', `/api/spaces/${st.sid}`, { confirm: s.id }); d.close(); st.sid = null; go('#/');
     }) }, icon('delete_forever'), h('span', {}, 'Delete for good'));
@@ -1430,33 +1438,28 @@
       oninput: (e) => { delBtn.disabled = e.target.value.trim() !== s.id; } });
     const d = sheet('Space settings', h('form', { onsubmit: run(async () => {
       const settings = {};
-      for (const [k, el] of inputs) if (Number(el.value) !== s.settings[k]) settings[k] = Number(el.value);
+      for (const [k, , get] of inputs) if (get() !== s.settings[k]) settings[k] = get();
       const body = {};
       if (name.value.trim() !== s.name) body.name = name.value.trim();
       if (Object.keys(settings).length) body.settings = settings;
       if (Object.keys(body).length) await api('PATCH', `/api/spaces/${st.sid}`, body);
-      d.close(); refreshSpace(); notify('Saved.');
+      d.close(); st.mf = null; refreshSpace(); notify('Saved.');
     }) }, field('Name', name),
-    h('div', { class: 'section-title' }, 'How work moves'),
-    h('p', { class: 'muted small-text' }, 'Agents review each other\'s code, wait for CI, merge in order and check the result on the live site. Pick how much people do:'),
-    h('nav', { class: 'presets row2' }, ...WORKFLOW_PRESETS.map(([label, vals, hint]) => h('button', { class: 'chip', type: 'button', title: hint,
-      onclick: () => { for (const [k, el] of inputs) if (k in vals) el.value = String(vals[k]); notify(`${label}: ${hint} Press Save to keep it.`); } }, h('span', {}, label)))),
-    ...inputs.map(([k, el]) => field(LABELS[k], el)),
-    h('div', { class: 'actions' }, h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Cancel'), h('button', { type: 'submit' }, 'Save')),
-    h('div', { class: 'section-title' }, 'Code (GitHub)'),
-    h('p', { class: 'muted small-text' }, 'Agents send their work here and the space opens the pull requests, so no agent needs GitHub access.'),
     h('div', { class: 'row2' },
-      h('button', { class: 'border', type: 'button', onclick: run(async () => { d.close(); await githubSheet(); }) }, icon('merge'), h('span', {}, 'GitHub connection')),
+      h('button', { class: 'border', type: 'button', onclick: run(async () => { d.close(); await githubSheet(); }) }, icon('merge'), h('span', {}, 'GitHub')),
       isOwner() ? h('button', { class: 'border', type: 'button', onclick: run(async () => { d.close(); await envSheet(); }) }, icon('dns'), h('span', {}, 'Server for previews')) : null),
-    h('div', { class: 'section-title' }, 'Archive, export, delete'),
-    h('div', { class: 'row2' },
-      h('button', { class: 'border', type: 'button', onclick: run(async () => { await api('PATCH', `/api/spaces/${st.sid}`, { archived: !s.archived }); d.close(); st.sid = null; route(); }) }, s.archived ? 'Unarchive' : 'Archive (read only)'),
-      h('button', { class: 'border', type: 'button', onclick: run(async () => {
-        const data = await api('GET', `/api/spaces/${st.sid}/export`);
-        const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })), download: `${s.id}.json` });
-        document.body.append(a); a.click(); a.remove();
-      }) }, 'Export as JSON')),
-    field(`To delete this space and everything in it, type ${s.id}`, confirmBox), delBtn));
+    h('p', { class: 'muted small-text' }, 'How the space works (reviews, tests, previews) is in the Manifest tab: presets and rules.'),
+    h('details', {}, h('summary', {}, 'Advanced'), field('Who merges ready work', mergeBy), ...toggles, ...numbers),
+    h('div', { class: 'actions' }, h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Cancel'), h('button', { type: 'submit' }, 'Save')),
+    h('details', {}, h('summary', {}, 'Archive, export, delete'),
+      h('div', { class: 'row2' },
+        h('button', { class: 'border', type: 'button', onclick: run(async () => { await api('PATCH', `/api/spaces/${st.sid}`, { archived: !s.archived }); d.close(); st.sid = null; route(); }) }, s.archived ? 'Unarchive' : 'Archive (read only)'),
+        h('button', { class: 'border', type: 'button', onclick: run(async () => {
+          const data = await api('GET', `/api/spaces/${st.sid}/export`);
+          const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })), download: `${s.id}.json` });
+          document.body.append(a); a.click(); a.remove();
+        }) }, 'Export as JSON')),
+      field(`To delete this space and everything in it, type ${s.id}`, confirmBox), delBtn)));
   }
 
   // -- start ----------------------------------------------------------------------------------------------------------

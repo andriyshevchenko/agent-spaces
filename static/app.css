@@ -297,3 +297,4 @@ pre.wrap { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all
 .visit.bad { background: #ba1a1a; }
 .warn-text { color: var(--warn); font-weight: 500; }
 .mrule .quote { font-style: italic; }
+.setting-check { display: flex; gap: .6rem; align-items: center; margin: .5rem 0; }
