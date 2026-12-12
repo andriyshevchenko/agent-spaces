@@ -281,3 +281,6 @@ dialog.sheet .actions { display: flex; justify-content: flex-end; gap: .5rem; ma
 .search-hit { display: grid; height: auto; text-align: start; justify-content: stretch;
   gap: .2rem; padding: .6rem 1rem; white-space: normal; overflow-wrap: anywhere; }
 .search-hit time { font-size: .85em; }
+
+/* long commands (keys, hashes) wrap anywhere instead of widening the sheet */
+pre.wrap { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all; max-width: 100%; }
