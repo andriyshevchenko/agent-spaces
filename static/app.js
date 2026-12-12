@@ -1272,7 +1272,7 @@
       h('div', {}, icon(e.last_ok_at ? 'check_circle' : 'pending'), ' ', h('b', {}, `${e.user}@${e.host}`), e.port !== 22 ? ` · port ${e.port}` : ''),
       h('div', { class: 'muted small-text' }, e.last_ok_at ? `Reached ${ago(e.last_ok_at)}.` : 'Not reached yet.'),
       e.host_key ? h('div', { class: 'muted small-text' }, 'Host key: ' + e.host_key) : null,
-      e.install ? h('p', { class: 'small-text' }, h('b', {}, 'Once, on the server'), ` (Linux, as ${e.user}, in sh or bash): paste this. The space's key can then only start its deploy receiver; it prints OK.`) : null,
+      e.install ? h('p', { class: 'small-text' }, h('b', {}, 'Once, on the server'), ` (Linux, as root or with sudo): paste this. It makes the user ${e.user} if there isn't one (no sudo, no password) and lets the space's key start only its deploy receiver. It prints OK.`) : null,
       e.install ? h('pre', { class: 'small-text wrap' }, e.install) : null,
       h('div', { class: 'row2' }, e.install ? copyButton(e.install, 'Copy the command') : null,
         h('button', { class: 'border', type: 'button', onclick: run(async () => {

@@ -3635,22 +3635,19 @@ class Store:
                "added_at": iso(r["added_at"]), "last_ok_at": iso(r["last_ok_at"]),
                "host_key_pinned": bool(r["known_hosts"]), "host_key": coderelay.host_fingerprint(r["known_hosts"])}
         if me["role"] == "admin":
-            out["install"] = self._install_command(r["public_key"], origin)
+            out["install"] = self._install_command(r["user"], r["public_key"], origin)
         return out
 
-    def _install_command(self, public_key, origin):
-        """One command for the owner to run once on the server, as the user the space logs in as. It
-        checks the receiver it downloads, and adds the key once, on a line of its own."""
-        line = f'restrict,command="$HOME/.spaces/receive" {public_key}'
+    def _install_command(self, user, public_key, origin):
+        """One command for the server's owner to paste once, as root (or with sudo). It downloads the
+        receiver, checks it, and the receiver sets itself up: it makes the user if needed (no sudo, no
+        password) and lets the space's key start it and nothing else."""
         with open(os.path.join(STATIC_DIR, "spaces-receive.sh"), "rb") as f:
             digest = hashlib.sha256(f.read()).hexdigest()
-        ak = "~/.ssh/authorized_keys"
-        return (f"mkdir -p ~/.spaces ~/.ssh && chmod 700 ~/.spaces ~/.ssh && "
-                f"curl -fsS {origin or ''}/static/spaces-receive.sh -o ~/.spaces/receive.new && "
-                f"echo \"{digest}  $HOME/.spaces/receive.new\" | sha256sum -c --quiet && "
-                f"mv ~/.spaces/receive.new ~/.spaces/receive && chmod 700 ~/.spaces/receive && "
-                f"touch {ak} && chmod 600 {ak} && "
-                f"{{ grep -qxF '{line}' {ak} || {{ [ -z \"$(tail -c1 {ak})\" ] || echo >> {ak}; echo '{line}' >> {ak}; }}; }} && echo OK")
+        return (f"f=$(mktemp) && {{ curl -fsS {origin or ''}/static/spaces-receive.sh -o \"$f\" && "
+                f"echo \"{digest}  $f\" | sha256sum -c --quiet && "
+                f"{{ S=; [ \"$(id -u)\" = 0 ] || S=sudo; $S sh \"$f\" --install {user} '{public_key}'; }}; "
+                f"r=$?; rm -f \"$f\"; [ $r = 0 ]; }}")
 
     def set_env(self, me, body, origin):
         """A space owner adds their server: the space makes its own key and shows the one command to run there."""

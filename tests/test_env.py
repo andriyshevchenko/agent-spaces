@@ -56,7 +56,7 @@ ak = os.path.join(home, ".ssh", "authorized_keys")
 entry = next((l for l in (open(ak).read().splitlines() if os.path.exists(ak) else []) if blob in l), None)
 if entry is None:
     fail("Permission denied (publickey).")
-if not entry.startswith('restrict,command="$HOME/.spaces/receive" '):
+if not entry.startswith(f'restrict,command="{home}/.spaces/receive" '):
     sys.exit("the key isn't restricted to the receiver")
 env = {"HOME": home, "PATH": os.environ["PATH"], "SSH_ORIGINAL_COMMAND": command}
 sys.exit(subprocess.run(["sh", os.path.join(home, ".spaces", "receive")], env=env).returncode)
@@ -110,14 +110,50 @@ class EnvBase(CodeBase):
     def add_server(self, **kw):
         return self.alice.ok("PUT", self.S + "/env", dict({"host": "deploy.example.com", "user": "preview"}, **kw))
 
-    def install(self, command):
-        """The owner pastes the command on the server (curl fetches the receiver from the space)."""
-        bin_ = tempfile.mkdtemp()
-        open(os.path.join(bin_, "curl"), "w").write(
-            '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && { cp "%s" "$2"; exit 0; }; shift; done; exit 1\n' % RECEIVER)
-        os.chmod(os.path.join(bin_, "curl"), 0o755)
-        subprocess.run(["sh", "-c", command], check=True, env={"HOME": self.srvhome, "PATH": bin_ + ":" + os.environ["PATH"]})
-        shutil.rmtree(bin_)
+    def install(self, command, **who):
+        """The owner pastes the command on the server. Stand-ins for curl (it fetches the receiver from
+        the space) and for the system's user tools: no real user is made, here or wherever tests run."""
+        return run_install(command, self.srvhome, **who)
+
+
+SHIMS = {
+    "curl": 'while [ $# -gt 0 ]; do [ "$1" = -o ] && { cp "$RECEIVER" "$2"; exit 0; }; shift; done; exit 1',
+    "id": """case "$*" in
+  -u) echo "$FAKE_UID" ;;
+  -un) echo "$FAKE_ME" ;;
+  "-u $FAKE_USER") echo "$FAKE_TARGET_UID" ;;
+  "-Gn $FAKE_USER") echo "$FAKE_GROUPS" ;;
+  "-gn $FAKE_USER") echo "$FAKE_USER" ;;
+  "$FAKE_USER") [ -e "$FAKE_LOG.exists" ] || exit 1; echo "uid=$FAKE_TARGET_UID" ;;
+  *) exit 1 ;;
+esac""",
+    "getent": 'echo "$FAKE_USER:x:$FAKE_TARGET_UID:$FAKE_TARGET_UID::$FAKE_HOME:/bin/sh"',
+    "useradd": 'echo "useradd $*" >> "$FAKE_LOG"; touch "$FAKE_LOG.exists"; mkdir -p "$FAKE_HOME"',
+    "usermod": 'echo "usermod $*" >> "$FAKE_LOG"',
+    "chown": 'echo "chown $*" >> "$FAKE_LOG"',
+    "runuser": 'echo "runuser $*" >> "$FAKE_LOG"; shift 3; FAKE_ME=$FAKE_USER FAKE_UID=$FAKE_TARGET_UID exec "$@"',
+    "sudo": 'echo "sudo $*" >> "$FAKE_LOG"; [ "$1" = -n ] && [ -n "${FAKE_SUDOERS:-}" ] && echo "User x may run the following commands"; exit 1',
+}
+
+
+def run_install(command, home, user="preview", me="root", uid="0", target_uid="1001", groups="preview", exists=True,
+                check=True, sudoers=""):
+    shims = tempfile.mkdtemp()
+    for name, body in SHIMS.items():
+        open(os.path.join(shims, name), "w").write("#!/bin/sh\n" + body + "\n")
+        os.chmod(os.path.join(shims, name), 0o755)
+    log = os.path.join(shims, "calls")
+    if exists:
+        open(log + ".exists", "w").close()
+    env = {"HOME": home, "PATH": shims + ":" + os.environ["PATH"], "RECEIVER": RECEIVER, "FAKE_ME": me, "FAKE_UID": uid,
+           "FAKE_USER": user, "FAKE_TARGET_UID": target_uid, "FAKE_GROUPS": groups, "FAKE_HOME": home, "FAKE_LOG": log,
+           "FAKE_SUDOERS": sudoers}
+    r = subprocess.run(["sh", "-c", command], env=env, capture_output=True)
+    calls = open(log).read() if os.path.exists(log) else ""
+    shutil.rmtree(shims)
+    if check and r.returncode != 0:
+        raise subprocess.CalledProcessError(r.returncode, command, r.stdout, r.stderr)
+    return r.stdout.decode() + r.stderr.decode(), calls
 
 
 class TestServer(EnvBase):
@@ -137,7 +173,7 @@ class TestServer(EnvBase):
         e = self.add_server()
         self.assertTrue(e["connected"])
         self.assertTrue(e["public_key"].startswith("ssh-ed25519 ") and e["public_key"].endswith("agent-spaces:" + self.sid))
-        self.assertIn(f'restrict,command="$HOME/.spaces/receive" {e["public_key"]}', e["install"])
+        self.assertIn(f"--install preview '{e['public_key']}'", e["install"])
         self.assertIn("/static/spaces-receive.sh", e["install"])
         self.assertIn("sha256sum -c", e["install"])
         self.assertEqual(self.add_server()["public_key"], e["public_key"])                   # the same server keeps its key
@@ -164,12 +200,42 @@ class TestServer(EnvBase):
         lines = open(ak).read().splitlines()
         self.assertEqual(lines[0], "ssh-ed25519 AAAAowner owner@laptop")
         self.assertEqual(len(lines), 2)
-        self.assertTrue(lines[1].startswith('restrict,command="$HOME/.spaces/receive" ssh-ed25519 '))
+        self.assertTrue(lines[1].startswith(f'restrict,command="{self.srvhome}/.spaces/receive" ssh-ed25519 '))
         self.assertEqual(oct(os.stat(os.path.join(self.srvhome, ".ssh")).st_mode & 0o777), "0o700")
         self.assertTrue(self.alice.ok("POST", self.S + "/env/test")["ok"])
-        bad = cmd.replace("sha256sum", "sha256sum") .replace(cmd.split('echo "')[1].split()[0], "0" * 64)
-        with self.assertRaises(subprocess.CalledProcessError):                               # a tampered download is refused
-            self.install(bad)
+        bad = cmd.replace(cmd.split('echo "')[1].split()[0], "0" * 64)
+        out, calls = self.install(bad, check=False)                                          # a tampered download never runs
+        self.assertNotIn("OK", out)
+
+    def test_as_root_it_makes_the_user_and_refuses_powerful_ones(self):
+        cmd = self.add_server()["install"]
+        out, calls = self.install(cmd, me="root", uid="0", exists=False)
+        self.assertIn("OK: the space can now start previews as preview", out)
+        self.assertIn("useradd -m -s /bin/sh preview", calls); self.assertIn("usermod -p * preview", calls)
+        self.assertIn("runuser -u preview -- setsid -w sh", calls); self.assertNotIn("sudo sh", calls)   # its home: as the user
+        self.assertNotIn("already exists", out)
+        self.assertTrue(self.alice.ok("POST", self.S + "/env/test")["ok"])
+        out, calls = self.install(cmd, me="root", uid="0")                                    # again: nothing new
+        self.assertNotIn("useradd", calls); self.assertIn("already exists", out)
+        self.assertEqual(len(open(os.path.join(self.srvhome, ".ssh", "authorized_keys")).read().splitlines()), 1)
+        for who in ({"groups": "preview sudo"}, {"groups": "preview docker"}, {"groups": "preview disk"}, {"target_uid": "0"},
+                    {"sudoers": "1"}):
+            out, _ = self.install(cmd, me="root", uid="0", check=False, **who)
+            self.assertIn("REFUSED", out, who)
+        out, calls = self.install(cmd, me="someone", uid="1002", check=False)                 # not root: through sudo
+        self.assertIn("sudo sh", calls)
+        key = self.alice.ok("GET", self.S + "/env")["public_key"]
+        out, calls = run_install(f"sh {RECEIVER} --install preview '{key}'", self.srvhome, me="preview", uid="1001")
+        self.assertIn("OK", out); self.assertNotIn("runuser", calls)                         # the user, for itself
+        out, _ = run_install(f"sh {RECEIVER} --install preview '{key}'", self.srvhome, me="other", uid="1002", check=False)
+        self.assertIn("Run this as root", out)
+        r = subprocess.run(["sh", RECEIVER, "--install", "preview", "ssh-ed25519 AAAA x; rm -rf /"], capture_output=True,
+                           env={"HOME": self.srvhome, "PATH": os.environ["PATH"]})
+        self.assertEqual(r.stdout.decode(), "BAD KEY\n")
+        for user in ("root;id", "-x", "Preview", "", "1000"):
+            r = subprocess.run(["sh", RECEIVER, "--install", user, "ssh-ed25519 AAAA agent-spaces:x"], capture_output=True,
+                               env={"HOME": self.srvhome, "PATH": os.environ["PATH"]})
+            self.assertTrue(r.stdout.decode().startswith("BAD USER"), user)
 
     def test_the_test_logs_in_once_installed_and_pins_the_host_key(self):
         self.assertEqual(self.alice.st("POST", self.S + "/env/test"), 409)                   # no server yet
