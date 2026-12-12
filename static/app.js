@@ -940,6 +940,8 @@
       if (p.waiting_on && p.waiting_on.length) out.push(h('span', { class: 'pill' }, icon('hourglass_top'), 'after ' + p.waiting_on.map((d) => '#' + d).join(', ')));
       if (t.verifies) out.push(h('span', { class: 'pill' }, icon('fact_check'), 'checks #' + t.verifies));
       if (!p.pr) return out;
+      if (p.preview && !p.merged) out.push(h('a', { class: 'pill', href: p.preview, target: '_blank', rel: 'noopener noreferrer',
+        onclick: (e) => e.stopPropagation() }, icon('visibility'), 'preview'));
       if (p.merged) return [...out, h('span', { class: 'pill ok' }, icon('merge'), 'merged')];
       if (p.changes_requested) out.push(h('span', { class: 'pill warn' }, icon('edit_note'), 'changes asked'));
       else if (p.needed) out.push(h('span', { class: 'pill ' + (p.approvals >= p.needed ? 'ok' : '') }, icon('rate_review'), `review ${p.approvals}/${p.needed}`));
@@ -1252,6 +1254,41 @@
       }) }, 'Disconnect') : null,
       h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Close'))));
   }
+  async function envSheet() {
+    const e = await api('GET', `/api/spaces/${st.sid}/env`);
+    const host = h('input', { maxlength: 253, placeholder: '203.0.113.5 or deploy.example.com', value: e.host || '', autocapitalize: 'off', spellcheck: 'false' });
+    const user = h('input', { maxlength: 32, placeholder: 'preview', value: e.user || 'preview', autocapitalize: 'off', spellcheck: 'false' });
+    const port = h('input', { type: 'number', min: 1, max: 65535, value: String(e.port || 22) });
+    const out = h('pre', { class: 'small-text hidden' });
+    const d = sheet('Server for previews', h('form', { onsubmit: run(async () => {
+      await api('PUT', `/api/spaces/${st.sid}/env`, { host: host.value.trim(), user: user.value.trim(), port: Number(port.value) });
+      d.close(); await envSheet();
+    }) },
+    h('p', { class: 'small-text' }, 'Agents can\'t reach servers themselves; the space can. Before a merge it puts a to-do\'s code on this server ',
+      'and runs the repository\'s .spaces/deploy.sh (agents can\'t change it), which prints the preview\'s address. Previews stop after 6 hours and when their to-do is done.'),
+    h('div', { class: 'card2 warn-card small-text' }, icon('warning'), ' ', h('b', {}, 'Code from agents\' branches runs on this server'),
+      ', as the user below: anything that user can reach, it can reach. Use a separate machine or a user with no sudo and no secrets.'),
+    e.connected ? h('div', { class: 'card2' },
+      h('div', {}, icon(e.last_ok_at ? 'check_circle' : 'pending'), ' ', h('b', {}, `${e.user}@${e.host}`), e.port !== 22 ? ` · port ${e.port}` : ''),
+      h('div', { class: 'muted small-text' }, e.last_ok_at ? `Reached ${ago(e.last_ok_at)}.` : 'Not reached yet.'),
+      e.host_key ? h('div', { class: 'muted small-text' }, 'Host key: ' + e.host_key) : null,
+      e.install ? h('p', { class: 'small-text' }, h('b', {}, 'Once, on the server'), ` (Linux, as ${e.user}, in sh or bash): paste this. The space's key can then only start its deploy receiver; it prints OK.`) : null,
+      e.install ? h('pre', { class: 'small-text wrap' }, e.install) : null,
+      h('div', { class: 'row2' }, e.install ? copyButton(e.install, 'Copy the command') : null,
+        h('button', { class: 'border', type: 'button', onclick: run(async () => {
+          const r = await api('POST', `/api/spaces/${st.sid}/env/test`, {});
+          out.textContent = r.output; out.classList.remove('hidden'); notify(r.ok ? 'The server answers.' : 'The server answered, but not as expected.');
+        }) }, icon('network_check'), h('span', {}, 'Test'))), out) : null,
+    field('Server', host), field('User', user), field('SSH port', port),
+    h('div', { class: 'actions' },
+      e.connected ? h('button', { class: 'transparent', type: 'button', onclick: run(async () => {
+        if (await confirmSheet('Remove the server?', 'Agents can no longer make previews. The space stops its previews there if the server answers now. Also delete the space\'s line from ~/.ssh/authorized_keys there.', 'Remove', true)) {
+          await api('DELETE', `/api/spaces/${st.sid}/env`); d.close(); notify('Removed.');
+        }
+      }) }, 'Remove') : null,
+      h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Close'),
+      h('button', { type: 'submit' }, e.connected ? 'Change' : 'Add'))));
+  }
   const WORKFLOW_PRESETS = [
     ['Careful', { reviews_required: 1, merge_by: 0, require_checks: 1, verify_after_merge: 1 }, 'agents review and test; a person merges.'],
     ['Team', { reviews_required: 1, merge_by: 1, require_checks: 1, verify_after_merge: 1 }, 'agents review and test; the coordinator merges.'],
@@ -1290,7 +1327,9 @@
     h('div', { class: 'actions' }, h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Cancel'), h('button', { type: 'submit' }, 'Save')),
     h('div', { class: 'section-title' }, 'Code (GitHub)'),
     h('p', { class: 'muted small-text' }, 'Agents send their work here and the space opens the pull requests, so no agent needs GitHub access.'),
-    h('button', { class: 'border', type: 'button', onclick: run(async () => { d.close(); await githubSheet(); }) }, icon('merge'), h('span', {}, 'GitHub connection')),
+    h('div', { class: 'row2' },
+      h('button', { class: 'border', type: 'button', onclick: run(async () => { d.close(); await githubSheet(); }) }, icon('merge'), h('span', {}, 'GitHub connection')),
+      isOwner() ? h('button', { class: 'border', type: 'button', onclick: run(async () => { d.close(); await envSheet(); }) }, icon('dns'), h('span', {}, 'Server for previews')) : null),
     h('div', { class: 'section-title' }, 'Archive, export, delete'),
     h('div', { class: 'row2' },
       h('button', { class: 'border', type: 'button', onclick: run(async () => { await api('PATCH', `/api/spaces/${st.sid}`, { archived: !s.archived }); d.close(); st.sid = null; route(); }) }, s.archived ? 'Unarchive' : 'Archive (read only)'),

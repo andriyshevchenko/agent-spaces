@@ -160,6 +160,16 @@ sreview() {   # sreview TODO_ID approve|changes "what you checked, or what must 
   out=$(_call POST "/todos/$1/review" "@$HOME/work/review.json"); rm -f ~/work/review.json
   case "$out" in *'"pipeline"'*) echo REVIEWED ;; *) echo "NOT REVIEWED: $out"; return 1 ;; esac
 }
+sdeploy() {   # sdeploy TODO_ID: a preview of the to-do's code on the space's server; prints its address
+  local out st i; out=$(_call POST "/todos/$1/deploy" '{}')
+  for i in $(seq 1 90); do      # it builds in the background: up to 15 minutes
+    st=$(echo "$out" | _j 'd.get("state", "")' 2>/dev/null)
+    [ "$st" = deploying ] || break
+    sleep 10; out=$(_call GET "/todos/$1/deploy")
+  done
+  if [ "$st" = ready ]; then echo "$out" | _j '"PREVIEW " + d["preview_url"] + "\n" + d.get("output", "")'
+  else echo "NO PREVIEW: $(echo "$out" | _j 'd.get("output") or d.get("error") or d' 2>/dev/null || echo "$out")"; return 1; fi
+}
 # End the run, so the next one can start.
 send() { spost /session/end "{\"session\": \"$(cat ~/.spaces/session)\"}" >/dev/null; rm -f ~/.spaces/session; }
 SH
@@ -244,7 +254,7 @@ on the to-do's branch, opens or updates its pull request, links it on the to-do 
 `review`. If `ssend` says NOT SENT for a timeout or a network error, just run it again: sending the
 same work twice is safe. Send when a piece of work is ready for review, not after every commit; a later `ssend`
 adds your new commits to the same pull request (after review comments, say). If the code changed under you (`doesn't apply`), `scode`
-again and redo the change on top. Files under `.github/` are
+again and redo the change on top. Files under `.github/` and `.spaces/` are
 for a person to change. Never merge; a person reviews and merges.
 
 **How work moves.** The inbox's `workflow` says how this space works; every to-do with code shows
@@ -252,7 +262,8 @@ its `pipeline` (what it waits on, approvals, checks, `ready`). Nobody needs to b
 this; it is the job.
 - *Review.* For each to-do in `reviews_for_me`: `scode ID` (you get its branch), read the change
   (`git -C ~/work/code diff <main branch>...HEAD`), run the tests when your guardrails allow it, and
-  try it if you can. Then `sreview ID approve "what you checked"` or
+  try it: when the space has a server (`sget /env` says connected), `sdeploy ID` puts the branch on
+  it and gives you a preview address (and whatever the project prints for testing it, just to you). Then `sreview ID approve "what you checked"` or
   `sreview ID changes "what must change and why"`; it is about exactly the code `scode` gave you (if
   the author sent new code meanwhile, it says so: `scode` again). Review for real: bugs, missing
   tests, behaviour the to-do asked for. Your review goes on the pull request too.

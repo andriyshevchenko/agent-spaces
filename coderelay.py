@@ -160,10 +160,10 @@ def mirror(root, space_id, repo, token, force=False):
     return path
 
 
-def bundle(root, space_id, repo, token, branches):
+def bundle(root, space_id, repo, token, branches, fresh=False):
     """A git bundle of the given branches (those that exist), as a temporary file the caller deletes."""
     with lock_for(space_id):
-        path = mirror(root, space_id, repo, token)
+        path = mirror(root, space_id, repo, token, force=fresh)
         refs = [b for b in branches if git(["rev-parse", "-q", "--verify", f"refs/heads/{b}"], cwd=path).returncode == 0]
         if not refs:
             raise RelayError(404, "the repository has none of those branches")
@@ -179,9 +179,12 @@ def bundle(root, space_id, repo, token, branches):
         return out
 
 
+PROTECTED_DIRS = (".github", ".spaces")   # CI runs with the repository's secrets; deploy recipes run on owners' servers
+
+
 def touches_protected(names):
-    """Paths a person changes, not an agent: .github itself or anything under it (CI runs with secrets)."""
-    return [f for f in names if f.lower() == ".github" or f.lower().startswith(".github/")]
+    """Paths a person changes, not an agent: .github and .spaces, themselves or anything under them."""
+    return [f for f in names if any(f.lower() == d or f.lower().startswith(d + "/") for d in PROTECTED_DIRS)]
 
 
 def _changed(work, a, b):
@@ -237,8 +240,8 @@ def apply_patch(root, space_id, repo, token, base, branch, patch, author, note):
             files = _changed(work, before, head)
             touched = touches_protected(files)
             if touched:
-                raise RelayError(403, "the patch changes " + ", ".join(touched[:5]) + ": workflow and CI files run with "
-                                      "the repository's secrets, so a person changes them, not an agent")
+                raise RelayError(403, "the patch changes " + ", ".join(touched[:5]) + ": CI workflows run with the repository's "
+                                      "secrets and deploy recipes run on owners' servers, so a person changes them")
             if _new_size(work, before, head) > MAX_NEW:
                 raise RelayError(413, f"the patch adds over {MAX_NEW // 1024 // 1024} MB; keep big files out of the repository")
             # the same commits again, authored by the agent, each saying where it came from
@@ -481,3 +484,125 @@ def missing_permissions(app_id, pem, inst_id):
         _inst_info[(app_id, inst_id)] = (perms, time.time())
     rank = {"read": 1, "write": 2}
     return [k for k, need in WANTED.items() if rank.get(perms.get(k), 0) < rank[need]]
+
+
+
+# -- environments: a server the space deploys previews to, over SSH ------------------------------
+SSH = os.environ.get("SPACES_SSH", "ssh")     # tests use a fake that runs the receiver locally
+MAX_DEPLOY_BUNDLE = 400 * 1024 * 1024         # the receiver reads at most 500 MB
+
+
+def new_ssh_key(comment):
+    """An ed25519 key pair made by the space: (private key in OpenSSH form, public key line)."""
+    from cryptography.hazmat.primitives import serialization as ser
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    k = ed25519.Ed25519PrivateKey.generate()
+    priv = k.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.OpenSSH, ser.NoEncryption()).decode()
+    pub = k.public_key().public_bytes(ser.Encoding.OpenSSH, ser.PublicFormat.OpenSSH).decode()
+    return priv, f"{pub} {comment}"
+
+
+def check_host(host, user, port):
+    import ipaddress
+    if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9.-]{1,253}|[0-9A-Fa-f:]{2,45}", host) or host.startswith("-"):
+        raise RelayError(400, "host is a name or address, like 203.0.113.5 or deploy.example.com")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+        if all(re.fullmatch(r"0[xX][0-9a-fA-F]*|[0-9]+", part) for part in host.split(".")):
+            raise RelayError(400, "write an address as four numbers, like 203.0.113.5")   # 2852039166, 0xa9.0xfe..., 169.254.43518
+    if ip is not None and getattr(ip, "ipv4_mapped", None):
+        ip = ip.ipv4_mapped
+    if ip is not None and (ip.is_link_local or ip.is_unspecified or ip.is_multicast):
+        raise RelayError(400, "that address isn't a server")
+    if not isinstance(user, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
+        raise RelayError(400, "user is a Unix user name, like preview")
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        raise RelayError(400, "port is 1 to 65535")
+
+
+def host_fingerprint(known_hosts):
+    """The pinned host key as ssh-keygen -lf shows it: SHA256:..."""
+    import base64
+    import hashlib
+    for line in (known_hosts or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            try:
+                blob = base64.b64decode(parts[2])
+            except ValueError:
+                continue
+            return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+    return None
+
+
+def deploy_bundle(root, space_id, repo, token, base, branch, head):
+    """A bundle of exactly the commit the space accepted for this branch, after checking GitHub still has
+    it there and that it changes nothing under .github or .spaces: the deploy recipe that runs is the
+    default branch's, as a person left it."""
+    with lock_for(space_id):
+        path = mirror(root, space_id, repo, token, force=True)
+        tip = git(["rev-parse", "-q", "--verify", f"refs/heads/{branch}^{{commit}}"], cwd=path)
+        if tip.returncode or tip.stdout.decode().strip() != head:
+            raise RelayError(409, "the branch on GitHub isn't the code sent through the space (it moved, or is gone); "
+                                  "send the work again (ssend) and deploy that")
+        names = git(["diff", "-z", "--no-renames", "--name-only", f"refs/heads/{base}...{head}"], cwd=path)
+        if names.returncode:
+            raise RelayError(500, "can't compare the branch: " + _tail(names))
+        touched = touches_protected([n for n in names.stdout.decode("utf-8", "surrogateescape").split("\0") if n])
+        if touched:
+            raise RelayError(403, "the branch changes " + ", ".join(touched[:5]) + ": a person changes those; "
+                                  "it won't run on the owner's server")
+        git(["update-ref", "refs/spaces/deploy", head], cwd=path)
+        fd, out = tempfile.mkstemp(prefix="deploy-", suffix=".bundle")
+        os.close(fd)
+        try:
+            r = git(["bundle", "create", "-q", out, "refs/spaces/deploy"], cwd=path, timeout=300)   # the receiver checks it out as BRANCH
+            if r.returncode:
+                raise RelayError(500, "can't make the bundle: " + _tail(r))
+            if os.path.getsize(out) > MAX_DEPLOY_BUNDLE:
+                raise RelayError(413, "the code is too big to deploy (over 400 MB)")
+        except BaseException:
+            os.unlink(out)
+            raise
+        return out
+
+
+def ssh_run(host, port, user, private_key, known_hosts, command, stdin_path=None, timeout=660):
+    """Run one receiver command on the server. Returns (exit code, the command's output, ssh's own
+    errors, known_hosts after): the server's host key is remembered on the first connection and must
+    match on every later one."""
+    work = tempfile.mkdtemp(prefix="ssh-")
+    try:
+        key = os.path.join(work, "key")
+        fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(private_key)
+        kh, errs, outp = (os.path.join(work, n) for n in ("known_hosts", "ssh.log", "out"))
+        with open(kh, "w") as f:
+            f.write(known_hosts or "")
+        args = [SSH, "-F", "/dev/null", "-E", errs, "-i", key, "-p", str(port), "-l", user,
+                "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+                "-o", f"UserKnownHostsFile={kh}", "-o", "GlobalKnownHostsFile=/dev/null",
+                "-o", "StrictHostKeyChecking=" + ("yes" if known_hosts else "accept-new"),
+                "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=4",
+                "-T", "--", host, command]
+        with open(outp, "wb") as out, (open(stdin_path, "rb") if stdin_path else open(os.devnull, "rb")) as stdin:
+            try:
+                r = subprocess.run(args, stdin=stdin, stdout=out, stderr=subprocess.STDOUT, timeout=timeout,
+                                   env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": work, "LC_ALL": "C"})
+            except subprocess.TimeoutExpired:
+                raise RelayError(504, "the server took too long")
+            except OSError as e:
+                raise RelayError(500, f"this server can't run ssh ({e.strerror}); its admin installs openssh-client")
+
+        def tail(path, n):
+            with open(path, "rb") as f:
+                f.seek(max(0, os.path.getsize(path) - n))
+                return f.read().decode("utf-8", "replace")
+        ssh_errors = tail(errs, 4000) if os.path.exists(errs) else ""
+        with open(kh) as f:
+            return r.returncode, tail(outp, 20000), ssh_errors, f.read()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)

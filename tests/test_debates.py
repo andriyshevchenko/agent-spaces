@@ -452,7 +452,12 @@ class TestLapsingClaims(DebateBase):
 
 def old_schema(version):
     """The tables as an older version made them, without the columns added since."""
-    old = spaces.SCHEMA.replace("  deleted INTEGER NOT NULL DEFAULT 0,\n  depends_on TEXT NOT NULL DEFAULT '[]',\n"
+    old = spaces.SCHEMA.replace("  senders TEXT NOT NULL DEFAULT '[]',\n  preview_url TEXT,\n  preview_at REAL\n",
+                                "  senders TEXT NOT NULL DEFAULT '[]'\n")                                         # 12
+    old = re.sub(r"CREATE TABLE IF NOT EXISTS space_env\(.*?\);\n", "", old, flags=re.S)
+    if version == 11:
+        return old
+    old = old.replace("  deleted INTEGER NOT NULL DEFAULT 0,\n  depends_on TEXT NOT NULL DEFAULT '[]',\n"
                                 "  reviewer_id INTEGER,\n  verifies INTEGER\n", "  deleted INTEGER NOT NULL DEFAULT 0\n")   # 11
     old = old.replace("  updated_at REAL NOT NULL,\n  head TEXT,\n  author_id INTEGER,\n  checks TEXT,\n  checks_at REAL,\n"
                       "  merged_at REAL,\n  senders TEXT NOT NULL DEFAULT '[]'\n", "  updated_at REAL NOT NULL\n")
@@ -512,6 +517,20 @@ class TestMigration(unittest.TestCase):
         c.close()
         spaces.Store(path)
 
+    def test_version_11_database_upgrades(self):
+        path = os.path.join(tempfile.mkdtemp(), "v11.db")
+        c = sqlite3.connect(path)
+        c.executescript(old_schema(11))
+        c.execute("PRAGMA user_version=11")
+        c.commit(); c.close()
+        spaces.Store(path)
+        c = sqlite3.connect(path)
+        self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], spaces.SCHEMA_VERSION)
+        self.assertIn("preview_url", [r[1] for r in c.execute("PRAGMA table_info(todo_code)")])
+        self.assertIn("space_env", [r[0] for r in c.execute("SELECT name FROM sqlite_master")])
+        c.close()
+        spaces.Store(path)   # and again: nothing left to do
+
     def test_version_10_database_upgrades(self):
         path = os.path.join(tempfile.mkdtemp(), "v10.db")
         c = sqlite3.connect(path)
@@ -524,6 +543,7 @@ class TestMigration(unittest.TestCase):
         self.assertIn("depends_on", [r[1] for r in c.execute("PRAGMA table_info(todos)")])
         self.assertIn("merged_at", [r[1] for r in c.execute("PRAGMA table_info(todo_code)")])
         self.assertIn("todo_reviews", [r[0] for r in c.execute("SELECT name FROM sqlite_master")])
+        self.assertIn("preview_url", [r[1] for r in c.execute("PRAGMA table_info(todo_code)")])
         c.close()
 
     def test_version_9_database_upgrades(self):

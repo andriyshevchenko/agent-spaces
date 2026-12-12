@@ -34,10 +34,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import passkeys  # noqa: E402  (next to this file)
 import coderelay  # noqa: E402
 
-VERSION = "5.1.0"
+VERSION = "5.2.0"
 AGENT_MIN_ROUND = 30          # minutes: each round of a debate an agent opens
 MAX_VOTE_CHANGES = 10         # per voter per debate
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 MODES = ("council", "hierarchy")   # how a space decides; fixed when the space is created
 MAX_CHAIN = 400               # steps followed up a chain of command
 
@@ -84,6 +84,11 @@ LEASE_DEFAULT_MINUTES = 20   # an agent's session lease; it renews while it work
 MAX_LEASE_MINUTES = 120
 
 MAX_BODY = 64 * 1024
+PREVIEW_HOURS = 6              # a preview is stopped after this long (the recipe should stop it by then too)
+DEPLOY_STALE = 25 * 60         # a deploy still "deploying" after this long no longer holds the space's slot
+STOP_TIMEOUT = 90              # seconds for a stop on the server
+SWEEP_RETRY = 30 * 60          # a preview that couldn't be stopped is tried again after this long
+PREVIEW_EVERY = 300            # seconds between looks for previews to stop
 PIPELINE_EVERY = 60            # seconds between looks at the spaces' open pull requests
 PATCH_BODY = 3 * 1024 * 1024   # a patch sent through the space (coderelay.MAX_PATCH, JSON-encoded)
 MAX_MESSAGE = 8000
@@ -140,6 +145,7 @@ STATIC_FILES = {
     "app.css": "text/css; charset=utf-8",
     "favicon.svg": "image/svg+xml",
     "markdown.js": "text/javascript; charset=utf-8",
+    "spaces-receive.sh": "text/plain; charset=utf-8",   # installed on an owner's server for SSH environments
     # Beer CSS (Material Design 3, MIT), kept here so the page loads nothing from elsewhere
     "vendor/beer-5.0.3.min.css": "text/css; charset=utf-8",
     "vendor/material-symbols-outlined.woff2": "font/woff2",
@@ -254,7 +260,21 @@ CREATE TABLE IF NOT EXISTS todo_code(
   checks TEXT,
   checks_at REAL,
   merged_at REAL,
-  senders TEXT NOT NULL DEFAULT '[]'
+  senders TEXT NOT NULL DEFAULT '[]',
+  preview_url TEXT,
+  preview_at REAL
+);
+CREATE TABLE IF NOT EXISTS space_env(
+  space_id TEXT PRIMARY KEY,
+  host TEXT NOT NULL,
+  port INTEGER NOT NULL DEFAULT 22,
+  user TEXT NOT NULL,
+  key_enc TEXT NOT NULL,
+  public_key TEXT NOT NULL,
+  known_hosts TEXT NOT NULL DEFAULT '',
+  added_by INTEGER,
+  added_at REAL NOT NULL,
+  last_ok_at REAL
 );
 CREATE TABLE IF NOT EXISTS todo_reviews(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -508,6 +528,11 @@ MIGRATE_TO_6_CREDENTIALS = (
     "ALTER TABLE credentials ADD COLUMN expires_at REAL",
     "ALTER TABLE credentials ADD COLUMN family TEXT",
     "ALTER TABLE credentials ADD COLUMN used_at REAL",
+)
+# Version 12: environments (a server the space deploys previews to, over SSH).
+MIGRATE_TO_12_CODE = (
+    "ALTER TABLE todo_code ADD COLUMN preview_url TEXT",
+    "ALTER TABLE todo_code ADD COLUMN preview_at REAL",
 )
 # Version 11: the workflow: dependencies, reviews, merging, verifying after a merge.
 MIGRATE_TO_11 = (
@@ -776,6 +801,8 @@ class Store:
         self.last_claim_sweep = 0.0
         self.last_coordinator_check = 0.0
         self.last_credential_sweep = 0.0
+        self.deploys, self.deploys_lock = {}, threading.Lock()   # previews being made: to-do id -> how it goes
+        self.sweep_retry = {}                                    # to-do id -> when to try stopping its preview again
         self.stopping = threading.Event()  # set when the server shuts down: waits return at once
         self.challenges = {}              # passkey ceremonies in progress (memory only)
         self.challenges_lock = threading.Lock()
@@ -783,7 +810,7 @@ class Store:
         try:
             c.execute("PRAGMA journal_mode=WAL")
             v = c.execute("PRAGMA user_version").fetchone()[0]
-            if v in (2, 3, 4, 5, 6, 7, 8, 9, 10):   # 2: teams, debates; ... 2-8 checks; 9 the app; all the workflow
+            if v in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11):   # 2: teams, debates; ... 9 the app; 2-10 the workflow; all previews
                 c.execute("BEGIN IMMEDIATE")
                 for sql in (MIGRATE_2_TO_3 if v == 2 else ()) + (MIGRATE_TO_4_SPACES if v < 4 else ()) + \
                         (MIGRATE_3_TO_4_DEBATES if v == 3 else ()) + (MIGRATE_TO_5_MEMBERS if v < 5 else ()) + \
@@ -793,7 +820,8 @@ class Store:
                     c.execute(sql)
                 for sql in (MIGRATE_TO_10 if v == 9 else ()):   # space_github exists from version 9; before, it's made new
                     c.execute(sql)
-                for sql in MIGRATE_TO_11 + (MIGRATE_TO_11_CODE if v >= 9 else ()):
+                for sql in (MIGRATE_TO_11 if v < 11 else ()) + (MIGRATE_TO_11_CODE if 9 <= v < 11 else ()) + \
+                        (MIGRATE_TO_12_CODE if v >= 9 else ()):
                     c.execute(sql)
                 # claim_ttl_hours became claim_ttl_minutes; keep each space's choice (0 stays "never")
                 for sp_id, raw in c.execute("SELECT id, settings FROM spaces").fetchall():
@@ -1702,7 +1730,8 @@ class Store:
         merged = code["merged_at"] is not None
         moved = bool(ck.get("gh_head")) and ck.get("gh_head") != code["head"]   # someone pushed to the branch directly
         closed = ck.get("open") is False
-        out.update({"pr": code["pr_url"], "head": code["head"], "approvals": approvals, "needed": st["reviews_required"],
+        out.update({"pr": code["pr_url"], "head": code["head"], "preview": code["preview_url"],
+                    "approvals": approvals, "needed": st["reviews_required"],
                     "changes_requested": changes, "checks": checks, "merged": merged, "merge_by": st["merge_by"],
                     "branch_moved": moved, "closed": closed, "checks_required": bool(st["require_checks"]),
                     "ready": bool(not merged and code["pr_number"] and code["head"] and r["status"] == "review"
@@ -2649,6 +2678,10 @@ class Store:
         return self._delete_space(me["space_id"], me["account_id"])
 
     def _delete_space(self, sid, by_account):
+        env = self._env_row(sid)
+        if env is not None:
+            self._stop_all_later(dict(env))
+
         def fn(c):
             if not c.execute("SELECT 1 FROM spaces WHERE id=?", (sid,)).fetchone():
                 raise ApiError(404, f"no space '{sid}'")
@@ -2666,6 +2699,7 @@ class Store:
             c.execute("DELETE FROM teams WHERE space_id=?", (sid,))
             c.execute("DELETE FROM todo_code WHERE todo_id IN (SELECT id FROM todos WHERE space_id=?)", (sid,))
             c.execute("DELETE FROM space_github WHERE space_id=?", (sid,))
+            c.execute("DELETE FROM space_env WHERE space_id=?", (sid,))
             c.execute("DELETE FROM todos WHERE space_id=?", (sid,))
             c.execute("DELETE FROM messages WHERE space_id=?", (sid,))
             c.execute("DELETE FROM events WHERE space_id=?", (sid,))
@@ -3315,7 +3349,7 @@ class Store:
         self.write(fn)
         return r["space_id"]
 
-    def code_bundle(self, me, branch=None):
+    def code_bundle(self, me, branch=None, fresh=False):
         """A git bundle of the default branch (and of an agent branch, when asked): clone it to work."""
         g = self._github(me["space_id"])
         branches = [g["base"]]
@@ -3324,7 +3358,7 @@ class Store:
                 raise ApiError(400, "branch is one of the space's agent/... branches")
             branches.append(branch)
         try:
-            return coderelay.bundle(self.repos_root(), me["space_id"], g["repo"], g["token"], branches), g
+            return coderelay.bundle(self.repos_root(), me["space_id"], g["repo"], g["token"], branches, fresh), g
         except coderelay.RelayError as e:
             raise ApiError(e.status, e.message)
 
@@ -3583,6 +3617,272 @@ class Store:
                         self._merge(sid, ready[0], None)
                     except ApiError:
                         failed.add(ready[0])
+
+    # -- environments: the owner's server, reached by the space over SSH ----------------------------
+    # Previews run code from agents' branches on that server, as its user: the owner is told so, and
+    # the key can start the receiver only; what the receiver runs is the default branch's recipe.
+    def _preview_prefix(self, sid):
+        return "s" + hashlib.sha256(sid.encode()).hexdigest()[:12]
+
+    def _env_row(self, sid):
+        return self.read(lambda c: c.execute("SELECT * FROM space_env WHERE space_id=?", (sid,)).fetchone())
+
+    def env_info(self, me, origin):
+        r = self._env_row(me["space_id"])
+        if r is None:
+            return {"connected": False}
+        out = {"connected": True, "host": r["host"], "port": r["port"], "user": r["user"], "public_key": r["public_key"],
+               "added_at": iso(r["added_at"]), "last_ok_at": iso(r["last_ok_at"]),
+               "host_key_pinned": bool(r["known_hosts"]), "host_key": coderelay.host_fingerprint(r["known_hosts"])}
+        if me["role"] == "admin":
+            out["install"] = self._install_command(r["public_key"], origin)
+        return out
+
+    def _install_command(self, public_key, origin):
+        """One command for the owner to run once on the server, as the user the space logs in as. It
+        checks the receiver it downloads, and adds the key once, on a line of its own."""
+        line = f'restrict,command="$HOME/.spaces/receive" {public_key}'
+        with open(os.path.join(STATIC_DIR, "spaces-receive.sh"), "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        ak = "~/.ssh/authorized_keys"
+        return (f"mkdir -p ~/.spaces ~/.ssh && chmod 700 ~/.spaces ~/.ssh && "
+                f"curl -fsS {origin or ''}/static/spaces-receive.sh -o ~/.spaces/receive.new && "
+                f"echo \"{digest}  $HOME/.spaces/receive.new\" | sha256sum -c --quiet && "
+                f"mv ~/.spaces/receive.new ~/.spaces/receive && chmod 700 ~/.spaces/receive && "
+                f"touch {ak} && chmod 600 {ak} && "
+                f"{{ grep -qxF '{line}' {ak} || {{ [ -z \"$(tail -c1 {ak})\" ] || echo >> {ak}; echo '{line}' >> {ak}; }}; }} && echo OK")
+
+    def set_env(self, me, body, origin):
+        """A space owner adds their server: the space makes its own key and shows the one command to run there."""
+        if me["role"] != "admin":
+            raise ApiError(403, "only the space's owners add a server")
+        if set(body) - {"host", "user", "port"}:
+            raise ApiError(400, "send {host, user, port?}")
+        host, user, port = body.get("host"), body.get("user"), body.get("port", 22)
+        try:
+            coderelay.check_host(host, user, port)
+        except coderelay.RelayError as e:
+            raise ApiError(e.status, e.message)
+
+        def fn(c):
+            old = c.execute("SELECT * FROM space_env WHERE space_id=?", (me["space_id"],)).fetchone()
+            if old is not None and (old["host"], old["port"], old["user"]) == (host, port, user):
+                return None
+            priv, pub = coderelay.new_ssh_key(f"agent-spaces:{me['space_id']}")
+            c.execute("INSERT OR REPLACE INTO space_env(space_id, host, port, user, key_enc, public_key, known_hosts, added_by, "
+                      "added_at) VALUES(?,?,?,?,?,?,'',?,?)", (me["space_id"], host, port, user,
+                                                             self._fernet(c).encrypt(priv.encode()).decode(), pub, me["account_id"], now()))
+            c.execute("UPDATE todo_code SET preview_url=NULL, preview_at=NULL WHERE todo_id IN (SELECT id FROM todos WHERE space_id=?)",
+                      (me["space_id"],))
+            self.audit(c, me["account_id"], "space.env_set", space_id=me["space_id"], host=host, user=user, port=port)
+            self.event(c, me["space_id"], me["id"], "space.env", {"connected": True, "host": host})
+            return dict(old) if old is not None else None
+        old = self.write(fn)
+        if old is not None:
+            self._stop_all_later(old)
+        return self.env_info(me, origin)
+
+    def drop_env(self, me):
+        if me["role"] != "admin":
+            raise ApiError(403, "only the space's owners remove the server")
+
+        def fn(c):
+            old = c.execute("SELECT * FROM space_env WHERE space_id=?", (me["space_id"],)).fetchone()
+            if old is None:
+                return None
+            c.execute("DELETE FROM space_env WHERE space_id=?", (me["space_id"],))
+            c.execute("UPDATE todo_code SET preview_url=NULL, preview_at=NULL WHERE todo_id IN (SELECT id FROM todos WHERE space_id=?)",
+                      (me["space_id"],))
+            self.audit(c, me["account_id"], "space.env_removed", space_id=me["space_id"], host=old["host"])
+            self.event(c, me["space_id"], me["id"], "space.env", {"connected": False})
+            return dict(old)
+        old = self.write(fn)
+        if old is not None:
+            self._stop_all_later(old)
+        return {"connected": False}
+
+    def _stop_all_later(self, row):
+        """Best effort, in the background: the previews on a server the space no longer uses stop."""
+        def go():
+            try:
+                self._ssh(row, "stop-all " + self._preview_prefix(row["space_id"]), timeout=STOP_TIMEOUT)
+            except (ApiError, coderelay.RelayError, ValueError):
+                pass
+        threading.Thread(target=go, daemon=True).start()
+
+    def _ssh(self, r, command, stdin_path=None, timeout=660):
+        """One receiver command on a server row; pins its host key on first contact. Returns (code, output)."""
+        key = self.read(lambda c: self._fernet(c).decrypt(r["key_enc"].encode()).decode())
+        try:
+            code, out, errs, kh = coderelay.ssh_run(r["host"], r["port"], r["user"], key, r["known_hosts"], command,
+                                                    stdin_path, timeout)
+        except coderelay.RelayError as e:
+            raise ApiError(e.status, e.message)
+        if kh and not r["known_hosts"]:   # first contact: the server's host key is the one from now on
+            self.write(lambda c: c.execute("UPDATE space_env SET known_hosts=? WHERE space_id=? AND known_hosts='' "
+                                           "AND public_key=?", (kh, r["space_id"], r["public_key"])), notify=False)
+        if code == 255 and errs.strip():   # ssh's own failure, not the command's
+            if "host key" in errs.lower() or "host identification" in errs.lower():
+                raise ApiError(502, "the server's host key changed since the space first met it; if that's expected, "
+                                    "a space owner removes the server and adds it again")
+            raise ApiError(502, "the space can't log in to the server: " + errs.strip()[-300:] +
+                           "\nHas the command from Environments been run on the server, as that user?")
+        self.write(lambda c: c.execute("UPDATE space_env SET last_ok_at=? WHERE space_id=? AND public_key=?",
+                                       (now(), r["space_id"], r["public_key"])), notify=False)
+        return code, out
+
+    def _env_run(self, sid, command, stdin_path=None, timeout=660):
+        r = self._env_row(sid)
+        if r is None:
+            raise ApiError(409, "this space has no server yet; a space owner adds one in the settings (Server for previews)")
+        return self._ssh(dict(r), command, stdin_path, timeout)
+
+    def test_env(self, me):
+        if me["role"] != "admin":
+            raise ApiError(403, "only the space's owners test the server")
+        code, out = self._env_run(me["space_id"], "ping")
+        return {"ok": code == 0 and "PONG" in out, "output": out.strip()[-2000:]}
+
+    def deploy_todo(self, me, todo_id):
+        """Put a to-do's code on the space's server as a preview. It runs in the background (a build can
+        take minutes): GET says how it went. The server gets exactly the commit sent through the space
+        (it needs no GitHub access) and runs the default branch's .spaces/deploy.sh on it. The preview's
+        address goes on the to-do; the full output (login links, say) only to whoever started it."""
+        sid = me["space_id"]
+        if not (me["kind"] == "agent" or can_plan(me)):
+            raise ApiError(403, "agents, planners and owners make previews")
+
+        def look(c):
+            self._get_todo(c, me, todo_id)
+            code = c.execute("SELECT * FROM todo_code WHERE todo_id=?", (todo_id,)).fetchone()
+            if code is None or not code["head"]:
+                raise ApiError(409, "this to-do has no code yet: send it first (ssend)")
+            return dict(code)
+        code = self.read(look)
+        if self._env_row(sid) is None:
+            raise ApiError(409, "this space has no server yet; a space owner adds one in the settings (Server for previews)")
+        g = self._github(sid)
+        with self.deploys_lock:
+            if any(d["space"] == sid and d["state"] == "deploying" and d["started"] > now() - DEPLOY_STALE
+                   for d in self.deploys.values()):
+                raise ApiError(409, "another preview of this space is being made; try again in a few minutes")
+            for k in [k for k, d in self.deploys.items() if d["state"] != "deploying" and d["started"] < now() - 86400]:
+                del self.deploys[k]
+            job = {"space": sid, "by": me["id"], "state": "deploying", "head": code["head"], "started": now(),
+                   "output": "", "preview_url": None}
+            self.deploys[todo_id] = job
+        threading.Thread(target=self._deploy_job, args=(me, todo_id, code, g, job), daemon=True).start()
+        return self.deploy_state(me, todo_id)
+
+    def _deploy_job(self, me, todo_id, code, g, job):
+        """Whatever happens, the job ends: ready or failed, never stuck as deploying."""
+        try:
+            url, out = self._deploy(me, todo_id, code, g)
+            with self.deploys_lock:
+                job.update(state="ready", preview_url=url, output=out.strip()[-4000:])
+        except (ApiError, coderelay.RelayError) as e:
+            with self.deploys_lock:
+                job.update(state="failed", output=e.message[-4000:])
+        except BaseException as e:  # pragma: no cover - a failing deploy never takes the server down
+            with self.deploys_lock:
+                job.update(state="failed", output=f"the deploy broke: {e!r}")
+
+    def _deploy(self, me, todo_id, code, g):
+        sid = me["space_id"]
+        name = f"{self._preview_prefix(sid)}-{todo_id}"
+        env = self._env_row(sid)
+        if env is None:
+            raise ApiError(409, "this space has no server any more")
+        env = dict(env)
+        path = coderelay.deploy_bundle(self.repos_root(), sid, g["repo"], g["token"], g["base"], code["branch"], code["head"])
+        try:
+            # from here something may run on the server (the receiver stops the to-do's earlier preview first)
+            self.write(lambda c: c.execute("UPDATE todo_code SET preview_url=NULL, preview_at=? WHERE todo_id=?",
+                                           (now(), todo_id)), notify=False)
+            rc, out = self._ssh(env, f"deploy {name} {code['branch']}", stdin_path=path)
+        finally:
+            os.unlink(path)
+        url = None
+        for line in out.splitlines():
+            m = re.fullmatch(r"\s*PREVIEW_URL=(https?://[^\s\"'<>]{1,300})\s*", line)
+            if m:
+                url = m.group(1)
+                break      # the first one: the recipe's own, before anything a build prints
+        if rc != 0 or url is None:
+            raise ApiError(502, "the deploy didn't finish" + (f" (exit {rc})" if rc else ": no PREVIEW_URL line") +
+                           ":\n" + out.strip()[-1500:])
+
+        def fn(c):
+            now_env = c.execute("SELECT public_key FROM space_env WHERE space_id=?", (sid,)).fetchone()
+            if now_env is None or now_env["public_key"] != env["public_key"]:
+                return None   # the server was removed or changed meanwhile
+            c.execute("UPDATE todo_code SET preview_url=? WHERE todo_id=?", (url, todo_id))
+            r = c.execute("SELECT * FROM todos WHERE id=?", (todo_id,)).fetchone()
+            out_t = self.todo_out(c, r)
+            self.event(c, sid, me["id"], "todo.updated", dict(out_t, preview=url))
+            return out_t
+        if self.write(fn) is None:
+            try:
+                self._ssh(env, f"stop {name}", timeout=STOP_TIMEOUT)   # on the old server, which the space no longer uses
+            except ApiError:
+                pass
+            raise ApiError(409, "the space's server was changed or removed during the deploy")
+        return url, out
+
+    def deploy_state(self, me, todo_id):
+        self.read(lambda c: self._get_todo(c, me, todo_id))
+        with self.deploys_lock:
+            job = self.deploys.get(todo_id)
+            job = dict(job) if job and job["space"] == me["space_id"] else None
+        url = self.read(lambda c: (c.execute("SELECT preview_url FROM todo_code WHERE todo_id=?", (todo_id,)).fetchone()
+                                   or {"preview_url": None})["preview_url"])
+        if job is None or (job["state"] == "ready" and not url):
+            return {"state": "ready" if url else "none", "preview_url": url}
+        out = {"state": job["state"], "preview_url": url if job["state"] != "failed" else None,
+               "started_at": iso(job["started"]), "head": job["head"]}
+        if job["by"] == me["id"]:
+            out["output"] = job["output"]
+        elif job["state"] == "failed":
+            out["output"] = job["output"].split("\n", 1)[0]   # why, without what the recipe printed
+        return out
+
+    def _deploying(self, todo_id):
+        with self.deploys_lock:
+            d = self.deploys.get(todo_id)
+            return bool(d and d["state"] == "deploying" and d["started"] > now() - DEPLOY_STALE)
+
+    def stop_preview(self, me, todo_id):
+        if not (me["kind"] == "agent" or can_plan(me)):
+            raise ApiError(403, "agents, planners and owners stop previews")
+        self.read(lambda c: self._get_todo(c, me, todo_id))
+        if self._deploying(todo_id):
+            raise ApiError(409, "this preview is being made right now; stop it when that's done")
+        self._env_run(me["space_id"], f"stop {self._preview_prefix(me['space_id'])}-{todo_id}", timeout=STOP_TIMEOUT)
+        self.write(lambda c: c.execute("UPDATE todo_code SET preview_url=NULL, preview_at=NULL WHERE todo_id=?", (todo_id,)))
+        return {"state": "none", "preview_url": None}
+
+    def preview_sweep(self):
+        """In its own thread: previews of finished or deleted to-dos, and those past PREVIEW_HOURS, are stopped
+        on the server. preview_at marks that something may still run there; it's cleared once stopped.
+        A server that doesn't answer is tried again later, not every minute."""
+        rows = self.read(lambda c: c.execute(
+            "SELECT k.todo_id, t.space_id, t.status, t.deleted, k.preview_at FROM todo_code k JOIN todos t ON t.id=k.todo_id "
+            "WHERE k.preview_at IS NOT NULL").fetchall())
+        for r in rows:
+            tid = r["todo_id"]
+            if not (r["deleted"] or r["status"] == "done" or r["preview_at"] < now() - PREVIEW_HOURS * 3600):
+                continue
+            if self._deploying(tid) or self.sweep_retry.get(tid, 0) > now():
+                continue
+            if self._env_row(r["space_id"]) is not None:
+                try:
+                    self._env_run(r["space_id"], f"stop {self._preview_prefix(r['space_id'])}-{tid}", timeout=STOP_TIMEOUT)
+                except ApiError:
+                    self.sweep_retry[tid] = now() + SWEEP_RETRY
+                    continue
+            self.sweep_retry.pop(tid, None)
+            self.write(lambda c: c.execute("UPDATE todo_code SET preview_url=NULL, preview_at=NULL WHERE todo_id=? AND preview_at=?",
+                                           (tid, r["preview_at"])), notify=False)
 
     # -- an agent's start-up checks ----------------------------------------------------------------
     def put_checks(self, me, body):
@@ -5068,6 +5368,13 @@ ROUTES = [
     ("POST", S + r"/todos/(?P<tid>\d{1,15})/patch", "submit_patch", True),
     ("POST", S + r"/todos/(?P<tid>\d{1,15})/review", "review_todo", True),
     ("POST", S + r"/todos/(?P<tid>\d{1,15})/merge", "merge_todo", True),
+    ("POST", S + r"/todos/(?P<tid>\d{1,15})/deploy", "deploy_todo", True),
+    ("GET", S + r"/todos/(?P<tid>\d{1,15})/deploy", "deploy_state", True),
+    ("DELETE", S + r"/todos/(?P<tid>\d{1,15})/deploy", "stop_preview", True),
+    ("GET", S + r"/env", "get_env", True),
+    ("PUT", S + r"/env", "put_env", True),
+    ("DELETE", S + r"/env", "delete_env", True),
+    ("POST", S + r"/env/test", "test_env", True),
     ("POST", S + r"/members/me/checks", "put_checks", True),
     ("GET", S + r"/members/me/task", "agent_task", True),
     ("GET", S + r"/members/me/checkpoint", "get_checkpoint", True),
@@ -5099,7 +5406,7 @@ ROUTES = [
     ("GET", S + r"/decisions", "decisions", True),
 ]
 ROUTES = [(m, re.compile("^" + p + "$"), n, sp) for m, p, n, sp in ROUTES]
-READ_ONLY_OK = {"state", "inbox", "get_checkpoint", "get_github", "code_bundle", "read", "events", "stream", "members", "get_member", "get_guardrails", "todos",
+READ_ONLY_OK = {"state", "inbox", "get_checkpoint", "get_github", "get_env", "delete_env", "deploy_state", "code_bundle", "read", "events", "stream", "members", "get_member", "get_guardrails", "todos",
                 "messages", "export", "delete_space", "remove_member", "teams", "debates", "get_debate", "decisions"}
 
 
@@ -5724,6 +6031,27 @@ class Handler(BaseHTTPRequestHandler):
     def api_review_todo(self, acct, me, body, q, tid):
         return self.store.review_todo(me, int(tid), body)
 
+    def api_deploy_todo(self, acct, me, body, q, tid):
+        return self.store.deploy_todo(me, int(tid))
+
+    def api_deploy_state(self, acct, me, body, q, tid):
+        return self.store.deploy_state(me, int(tid))
+
+    def api_stop_preview(self, acct, me, body, q, tid):
+        return self.store.stop_preview(me, int(tid))
+
+    def api_get_env(self, acct, me, body, q):
+        return self.store.env_info(me, self.server.origin)
+
+    def api_put_env(self, acct, me, body, q):
+        return self.store.set_env(me, body, self.server.origin)
+
+    def api_delete_env(self, acct, me, body, q):
+        return self.store.drop_env(me)
+
+    def api_test_env(self, acct, me, body, q):
+        return self.store.test_env(me)
+
     def api_merge_todo(self, acct, me, body, q, tid):
         return self.store.merge_todo(me, int(tid))
 
@@ -5889,6 +6217,7 @@ class SpacesServer(ThreadingHTTPServer):
         self.ticker_stop = threading.Event()
         threading.Thread(target=self._tick_loop, daemon=True, name="tick").start()
         threading.Thread(target=self._pipeline_loop, daemon=True, name="pipeline").start()
+        threading.Thread(target=self._preview_loop, daemon=True, name="previews").start()
 
     def _pipeline_loop(self):
         """GitHub is asked about open pull requests in its own thread: requests never wait on it."""
@@ -5897,6 +6226,14 @@ class SpacesServer(ThreadingHTTPServer):
                 self.store.pipeline_tick()
             except Exception as e:  # pragma: no cover
                 sys.stderr.write(f"pipeline error: {e!r}\n")
+
+    def _preview_loop(self):
+        """Stopping previews talks to owners' servers: in its own thread, so a slow one delays nothing else."""
+        while not self.ticker_stop.wait(PREVIEW_EVERY):
+            try:
+                self.store.preview_sweep()
+            except Exception as e:  # pragma: no cover
+                sys.stderr.write(f"preview error: {e!r}\n")
 
     def _tick_loop(self):
         while not self.ticker_stop.wait(TICK_EVERY):
