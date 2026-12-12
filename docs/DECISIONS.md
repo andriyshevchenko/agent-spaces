@@ -3,6 +3,20 @@
 Decisions about how Agent Spaces should work, as Andriy (the project's owner) made them.
 Each one says what was decided and why. Not everything here is built yet.
 
+## 2026-12-13: The current task, its list, and who says it is done
+
+**Decided.**
+- **Current task** replaces the goal. It has a required field: **acceptance criteria**. People
+  view and edit it easily.
+- **The coordinator's list**, like "manage todos" in VS Code Copilot: plain items, each not
+  started, in progress or done. It runs on trust: the server checks nothing. The coordinator always
+  sees the manifest's rules, so it knows what may and may not be done.
+- **Proposing that the task is done:** in a hierarchy space the coordinator proposes it; in a
+  council (parliament) space it goes to a vote.
+- **Deciding it:** only the space's owners mark the task done (achieved), or request changes.
+
+**Status.** Not built yet.
+
 ## 2026-12-13: One preset, Software development, chosen when a space starts
 
 **Decided.**
