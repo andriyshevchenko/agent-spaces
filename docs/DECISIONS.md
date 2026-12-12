@@ -15,6 +15,13 @@ Each one says what was decided and why. Not everything here is built yet.
   council (parliament) space it goes to a vote.
 - **Deciding it:** only the space's owners mark the task done (achieved), or request changes.
 
+**How it looks** (approved mockups, in the dashboard's own design system):
+[working](mockups/current-task-working.png), [proposed done](mockups/current-task-proposed-done.png).
+At the top of the chat: the current task, its "done when" line and the list. Done items: a green
+check, struck through. In progress: the spinner, in bold. Not started: a small grey dot (not the
+empty circle in the mockup). When the coordinator proposes the task done, a card under the list
+says so, with a button to review it.
+
 **Status.** Not built yet.
 
 ## 2026-12-13: One preset, Software development, chosen when a space starts
