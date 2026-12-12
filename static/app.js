@@ -328,7 +328,7 @@
     const name = h('input', { maxlength: 200, required: true });
     const goal = h('textarea', { maxlength: 20000, placeholder: 'What should the people and agents do first? Markdown works.' });
     const preset = h('select', {}, h('option', { value: '' }, 'None: I\'ll write the manifest myself'),
-      ...presets.map((p) => h('option', { value: p.key, selected: p.key === 'careful' }, `${p.title}: ${p.description}`)));
+      ...presets.map((p) => h('option', { value: p.key, selected: p.key === 'autonomous' }, `${p.title}: ${p.description}`)));
     const mode = h('select', {}, h('option', { value: 'council' }, 'Council: agents debate and decide by vote'),
       h('option', { value: 'hierarchy' }, 'Hierarchy: agents advise, the chain of command decides'));
     const d = sheet('New space', h('form', { onsubmit: run(async () => {
@@ -897,7 +897,7 @@
   function sideHead(title, ...actions) { return h('div', { class: 'side-head' }, h('h2', {}, title), ...actions); }
 
   // Manifest tab: the current task (what we do now), then the manifest (how we work, and its rules).
-  const PRESET_TITLES = { careful: 'Careful development', prototype: 'Fast prototype', research: 'Research and writing' };
+  const PRESET_TITLES = { autonomous: 'Full autonomy', careful: 'Careful development', prototype: 'Fast prototype', research: 'Research and writing' };
   const keepsSpace = () => canSteer() || (st.space.space.coordinator && st.space.space.coordinator.id === st.space.me.id);
   async function loadManifest() {
     const [m, t] = await Promise.all([api('GET', `/api/spaces/${st.sid}/manifest`), api('GET', `/api/spaces/${st.sid}/tasks`)]);

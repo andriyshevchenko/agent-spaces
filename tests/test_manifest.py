@@ -146,7 +146,8 @@ class TestManifest(ManifestBase):
 
     def test_presets_set_the_manifest_rules_and_settings(self):
         presets = {p["key"]: p for p in self.guest.ok("GET", "/api/presets")["presets"]}
-        self.assertEqual(set(presets), {"careful", "prototype", "research"})
+        self.assertEqual(set(presets), {"autonomous", "careful", "prototype", "research"})
+        self.assertEqual(self.guest.ok("GET", "/api/presets")["presets"][0]["key"], "autonomous")   # first in the list
         self.assertEqual(self.bob.st("POST", self.S + "/manifest/preset", {"preset": "careful"}), 403)
         self.assertEqual(self.alice.st("POST", self.S + "/manifest/preset", {"preset": "nope"}), 400)
         self.assertIsNone(self.guest.ok("GET", self.S + "/manifest")["preset"])

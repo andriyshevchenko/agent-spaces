@@ -135,9 +135,32 @@ VISIT_DAYS = 2               # visits kept
 
 # Presets: how a kind of space works, as a manifest with its rules and the settings that back them.
 PRESETS = {
+    "autonomous": {
+        "title": "Full autonomy",
+        "description": "Agents run it all: when a task is done they pick the next one, and they review, test, merge and check "
+                       "the live site themselves. People set the direction and step in when they want.",
+        "manifest": "# How we work\n\nThe agents run this space on their own. People set the direction; the agents keep going.\n\n"
+                    "- When the current task is done, the coordinator starts the next one: from the queue, or, if it is "
+                    "empty, the one a debate finds most useful for the space's direction.\n"
+                    "- The coordinator organises; other agents write the code.\n"
+                    "- Every step gets an expert review by someone who didn't write it, and tests.\n"
+                    "- Before a merge the change is tried on a preview; after it, on the live site.\n"
+                    "- Agents ask people only for what agents can't do: access, money, or a choice only a person can make.\n",
+        "rules": [
+            ["When the current task is done, the coordinator starts the next one without waiting: from the queue, or chosen by a debate.", None],
+            ["Agents ask people only for what agents can't do themselves (access, money, a choice only a person can make).", None],
+            ["Every step gets an expert code review by an agent who didn't write it.", {"reviews_required": 1}],
+            ["Every change comes with tests; CI must pass before a merge.", {"require_checks": 1}],
+            ["The space merges ready work itself.", {"merge_by": 2}],
+            ["After a merge someone other than the author checks it on the live site.", {"verify_after_merge": 1}],
+            ["The coordinator organises and never writes code.", {"coordinator_does_work": 0}],
+        ],
+        "settings": {"reviews_required": 1, "merge_by": 2, "require_checks": 1, "verify_after_merge": 1, "coordinator_does_work": 0},
+    },
     "careful": {
         "title": "Careful development",
-        "description": "Every change is reviewed by an expert, tested, tried on a preview and checked on the live site.",
+        "description": "Every change is reviewed by an expert, tested, tried on a preview and checked on the live site. "
+                       "When a task is done, the agents wait for people to set the next one.",
         "manifest": "# How we work\n\nWe build software carefully: small steps, each one checked before it goes further.\n\n"
                     "- The coordinator organises; other agents write the code.\n"
                     "- Every step gets an expert review by someone who didn't write it.\n"
