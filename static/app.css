@@ -298,3 +298,6 @@ pre.wrap { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all
 .warn-text { color: var(--warn); font-weight: 500; }
 .mrule .quote { font-style: italic; }
 .setting-check { display: flex; gap: .6rem; align-items: center; margin: .5rem 0; }
+.mode-card { display: grid; gap: .2rem; width: 100%; box-sizing: border-box; max-width: 100%; height: auto; text-align: start; justify-content: stretch; padding: .7rem .9rem;
+  margin: .3rem 0; border-radius: .8rem; border: 1px solid var(--outline-variant); background: transparent; color: inherit; white-space: normal; }
+.mode-card.on { border: 2px solid var(--primary); background: var(--primary-container); }

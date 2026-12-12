@@ -149,8 +149,12 @@ class TestManifest(ManifestBase):
         self.assertEqual(set(presets), {"careful", "prototype", "research"})
         self.assertEqual(self.bob.st("POST", self.S + "/manifest/preset", {"preset": "careful"}), 403)
         self.assertEqual(self.alice.st("POST", self.S + "/manifest/preset", {"preset": "nope"}), 400)
+        self.assertIsNone(self.guest.ok("GET", self.S + "/manifest")["preset"])
         m = self.alice.ok("POST", self.S + "/manifest/preset", {"preset": "prototype"})
-        self.assertIn("We try ideas quickly", m["text"])
+        self.assertIn("We try ideas quickly", m["text"]); self.assertEqual(m["preset"], "prototype")
+        self.alice.ok("PATCH", self.S, {"settings": {"merge_by": 0}})
+        self.assertIsNone(self.guest.ok("GET", self.S + "/manifest")["preset"])               # changed by hand: custom
+        self.alice.ok("PATCH", self.S, {"settings": {"merge_by": 2}})
         self.assertTrue(all(r["by_human"] and r["author"]["name"] == "Alice" for r in m["rules"]))
         self.assertEqual(self.guest.ok("GET", self.S)["space"]["settings"]["merge_by"], 2)
         again = self.alice.ok("POST", self.S + "/manifest/preset", {"preset": "prototype"})

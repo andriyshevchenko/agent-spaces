@@ -3768,10 +3768,20 @@ class Store:
                 "setting_now": {k: current.get(k) for k in setting} if setting else None,
                 "removal_proposed_by": self.brief(c, r["removal_proposed_by"]), "created_at": iso(r["created_at"])}
 
+    def current_preset(self, c, sid):
+        """The preset the space works by: the last one chosen, while its settings still hold; else None (custom)."""
+        h = c.execute("SELECT detail FROM manifest_history WHERE space_id=? AND kind='preset' ORDER BY id DESC LIMIT 1", (sid,)).fetchone()
+        key = json.loads(h["detail"]).get("preset") if h else None
+        if key not in PRESETS:
+            return None
+        cur = self.settings(c, sid)
+        return key if all(cur.get(k) == v for k, v in PRESETS[key]["settings"].items()) else None
+
     def manifest_out(self, c, sid):
         sp = c.execute("SELECT manifest FROM spaces WHERE id=?", (sid,)).fetchone()
         rules = c.execute("SELECT * FROM manifest_rules WHERE space_id=? AND removed_at IS NULL ORDER BY id", (sid,)).fetchall()
-        return {"text": sp["manifest"] if sp else "", "rules": [self._rule_out(c, r) for r in rules]}
+        return {"text": sp["manifest"] if sp else "", "rules": [self._rule_out(c, r) for r in rules],
+                "preset": self.current_preset(c, sid)}
 
     def get_manifest(self, me):
         return self.read(lambda c: self.manifest_out(c, me["space_id"]))

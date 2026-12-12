@@ -495,7 +495,7 @@
     fill($('#space-head'), appbar({ back: '#/', title: sp.space.name,
       sub: [co ? `Coordinator: ${co.name}` : 'No coordinator yet', agentsOn ? `${agentsOn} agent(s) online` : null,
         sp.space.archived ? 'archived' : null].filter(Boolean).join(' · '),
-      actions: [isOwner() ? iconBtn('settings', 'Space settings', settingsSheet) : null, meButton()] }));
+      actions: [isOwner() ? iconBtn('settings', 'Space settings', run(settingsSheet)) : null, meButton()] }));
   }
   function paintTabs() {
     const sp = st.space;
@@ -897,6 +897,7 @@
   function sideHead(title, ...actions) { return h('div', { class: 'side-head' }, h('h2', {}, title), ...actions); }
 
   // Manifest tab: the current task (what we do now), then the manifest (how we work, and its rules).
+  const PRESET_TITLES = { careful: 'Careful development', prototype: 'Fast prototype', research: 'Research and writing' };
   const keepsSpace = () => canSteer() || (st.space.space.coordinator && st.space.space.coordinator.id === st.space.me.id);
   async function loadManifest() {
     const [m, t] = await Promise.all([api('GET', `/api/spaces/${st.sid}/manifest`), api('GET', `/api/spaces/${st.sid}/tasks`)]);
@@ -983,7 +984,7 @@
         h('div', { class: 'section-title row2' }, icon('menu_book'), 'How we work',
           steer ? h('button', { class: 'border tight', onclick: () => { st.editGoal = 'manifest'; paintSide(); } }, icon('edit'), h('span', {}, 'Edit')) : null),
         h('div', { class: 'card2' }, m.text ? md(m.text) : h('p', { class: 'muted' }, isOwner() ? 'No manifest yet. Start from a preset, or write how this space should work.' : 'No manifest yet.'),
-          isOwner() && !s.archived ? h('button', { class: 'border tight', onclick: run(presetSheet) }, icon('auto_awesome'), h('span', {}, 'Use a preset')) : null),
+          h('div', { class: 'muted small-text' }, icon('tune'), ' ', m.preset ? `Mode: ${PRESET_TITLES[m.preset] || m.preset}` : 'Mode: custom', ' · change it in Space settings (⚙)')),
         h('div', { class: 'section-title' }, `Rules (${m.rules.length})`),
         h('div', { class: 'card2' }, ...(m.rules.length ? m.rules.map(ruleEl) : [h('p', { class: 'muted small-text' }, 'None yet. Say a rule in the chat ("expert review for every step") and the coordinator adds it here.')]),
           steer && human ? h('button', { class: 'border tight', onclick: run(async () => {
@@ -999,16 +1000,7 @@
           h('div', { class: 'row2 nowrap' }, icon(s.mode === 'hierarchy' ? 'account_tree' : 'how_to_vote'),
             h('span', {}, s.mode === 'hierarchy' ? 'Hierarchy: agents advise, and the chain of command decides.' : 'Council: when the agents have to choose, they debate and vote.')))));
   }
-  async function presetSheet() {
-    const { presets } = await api('GET', '/api/presets');
-    const d = sheet('Start from a preset', h('div', {},
-      h('p', { class: 'small-text muted' }, 'A preset sets the manifest text, adds its rules (as yours) and the settings that back them. Rules you already have stay.'),
-      ...presets.map((p) => h('div', { class: 'card2' }, h('b', {}, p.title), h('p', { class: 'small-text' }, p.description),
-        h('ul', { class: 'small-text' }, ...p.rules.map((r) => h('li', {}, r))),
-        h('button', { class: 'border tight', onclick: run(async () => {
-          await api('POST', `/api/spaces/${st.sid}/manifest/preset`, { preset: p.key }); d.close(); st.mf = null; await refreshSpace(); notify(`${p.title}: set.`);
-        }) }, h('span', {}, 'Use this'))))));
-  }
+
 
   const STATUS = { in_progress: ['progress_activity', 'In progress'], review: ['rate_review', 'Ready for review'], blocked: ['block', 'Blocked'], open: ['radio_button_unchecked', 'Open'], done: ['task_alt', 'Done'] };
   function paintTasks(box) {
@@ -1407,8 +1399,17 @@
       h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Close'),
       h('button', { type: 'submit' }, e.connected ? 'Change' : 'Add'))));
   }
-  function settingsSheet() {
+  async function settingsSheet() {
     const s = st.space.space;
+    const [{ presets }, man] = await Promise.all([api('GET', '/api/presets'), api('GET', `/api/spaces/${st.sid}/manifest`)]);
+    const modeCard = (p) => h('button', { type: 'button', class: 'mode-card' + (man.preset === p.key ? ' on' : ''), disabled: !isOwner() || s.archived,
+      onclick: run(async () => {
+        if (man.preset === p.key) return notify(`${p.title} is already on.`);
+        if (await confirmSheet(`Switch to ${p.title}?`, `${p.description}\n\nThe agents get it on their next run.`, 'Switch', false)) {
+          await api('POST', `/api/spaces/${st.sid}/manifest/preset`, { preset: p.key }); d.close(); st.mf = null; await refreshSpace(); notify(`${p.title}: on.`);
+        }
+      }) }, h('div', { class: 'row2' }, icon(man.preset === p.key ? 'radio_button_checked' : 'radio_button_unchecked'), h('b', {}, p.title)),
+      h('div', { class: 'small-text muted' }, p.description));
     // Simple first: the name and the two connections. How the space works lives in the Manifest tab;
     // the numbers are under Advanced, the irreversible things under their own fold.
     const YES_NO = { require_checks: 'CI must pass before a merge', verify_after_merge: 'After a merge, someone else checks it on the live site',
@@ -1444,11 +1445,14 @@
       if (Object.keys(settings).length) body.settings = settings;
       if (Object.keys(body).length) await api('PATCH', `/api/spaces/${st.sid}`, body);
       d.close(); st.mf = null; refreshSpace(); notify('Saved.');
-    }) }, field('Name', name),
+    }) },
+    h('div', { class: 'section-title' }, 'How this space works'),
+    ...presets.map(modeCard),
+    man.preset ? null : h('p', { class: 'small-text muted' }, 'Now: custom (your own rules and settings).'),
+    field('Name', name),
     h('div', { class: 'row2' },
       h('button', { class: 'border', type: 'button', onclick: run(async () => { d.close(); await githubSheet(); }) }, icon('merge'), h('span', {}, 'GitHub')),
       isOwner() ? h('button', { class: 'border', type: 'button', onclick: run(async () => { d.close(); await envSheet(); }) }, icon('dns'), h('span', {}, 'Server for previews')) : null),
-    h('p', { class: 'muted small-text' }, 'How the space works (reviews, tests, previews) is in the Manifest tab: presets and rules.'),
     h('details', {}, h('summary', {}, 'Advanced'), field('Who merges ready work', mergeBy), ...toggles, ...numbers),
     h('div', { class: 'actions' }, h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Cancel'), h('button', { type: 'submit' }, 'Save')),
     h('details', {}, h('summary', {}, 'Archive, export, delete'),
