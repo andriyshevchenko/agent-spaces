@@ -84,10 +84,14 @@ class Base(unittest.TestCase):
 
     def tearDown(self):
         self.srv.shutdown(); self.srv.server_close()
-        for root, dirs, files in os.walk(self.tmp, topdown=False):
-            for f in files:
-                os.remove(os.path.join(root, f))
-            os.rmdir(root)
+        # a request thread may still be finishing its bookkeeping (a visit is noted after the answer),
+        # and SQLite removes its -wal/-shm files when the last connection closes: tolerate both
+        import shutil
+        for _ in range(50):
+            shutil.rmtree(self.tmp, ignore_errors=True)
+            if not os.path.exists(self.tmp):
+                break
+            time.sleep(0.05)
 
 
 class TestBasics(Base):
