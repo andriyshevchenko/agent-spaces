@@ -301,3 +301,8 @@ pre.wrap { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all
 .mode-card { display: grid; gap: .2rem; width: 100%; box-sizing: border-box; max-width: 100%; height: auto; text-align: start; justify-content: stretch; padding: .7rem .9rem;
   margin: .3rem 0; border-radius: .8rem; border: 1px solid var(--outline-variant); background: transparent; color: inherit; white-space: normal; }
 .mode-card.on { border: 2px solid var(--primary); background: var(--primary-container); }
+
+.reaction-bar, .reaction-row { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.reaction-bar { margin-block-start: .25rem; }
+.reaction-row { margin-block: .4rem; overflow-wrap: anywhere; }
+.reaction-row [aria-pressed="true"] { outline: 2px solid currentColor; }
