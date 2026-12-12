@@ -442,6 +442,12 @@ CREATE TABLE IF NOT EXISTS messages(
   debate_id INTEGER,
   created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS message_reactions(
+  message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+  emoji TEXT NOT NULL,
+  PRIMARY KEY(message_id, member_id)
+);
 CREATE TABLE IF NOT EXISTS events(
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
@@ -1891,7 +1897,7 @@ class Store:
                 "mentions": json.loads(r["mentions"]),
                 "body": r["body"], "reply_to": r["reply_to"], "thread_id": r["thread_id"],
                 "team": cls.team_brief(c, r["team_id"]), "debate_id": r["debate_id"],
-                "reply_count": replies, "created_at": iso(r["created_at"])}
+                "reactions": cls.reactions(c, r["id"]), "reply_count": replies, "created_at": iso(r["created_at"])}
 
     @classmethod
     def space_out(cls, c, r):
@@ -2713,8 +2719,9 @@ class Store:
                         self.event_cache.pop(next(iter(self.event_cache)))
                     self.event_cache[key] = hit
             shared, more = hit
-            evs = [dict(e, data=self.redact(c, e["type"], e["data"], me)) for e in shared]
-            cursor = evs[-1]["seq"] if more else max(top, 0)
+            evs = [dict(e, data=self.redact(c, e["type"], e["data"], me)) for e in shared
+                   if e["type"] != "reaction" or self.visible_message(c, me, e["data"]["message_id"]) is not None]
+            cursor = shared[-1]["seq"] if more else max(top, 0)
             if for_me:
                 coord = is_coordinator(c, me)
                 evs = [e for e in evs if self._relevant(c, e, me, coord)]
@@ -2890,6 +2897,8 @@ class Store:
             for r in c.execute("SELECT * FROM events WHERE space_id=? ORDER BY seq", (space_id,)):
                 data = json.loads(r["data"])
                 if viewer is not None:
+                    if r["type"] == "reaction" and self.visible_message(c, me, data["message_id"]) is None:
+                        continue
                     data = self.redact(c, r["type"], data, me)
                 evs.append({"seq": r["seq"], "type": r["type"], "actor_id": r["actor_id"], "data": data, "at": iso(r["created_at"])})
             return {"exported_at": iso(now()), "version": VERSION, "space": self.space_out(c, sp),
@@ -3132,6 +3141,37 @@ class Store:
             return {"id": todo_id, "deleted": True}
         return self.write(fn)
 
+    @staticmethod
+    def reactions(c, message_id):
+        rows = c.execute("SELECT r.member_id, m.name, r.emoji FROM message_reactions r "
+                         "JOIN members m ON m.id=r.member_id WHERE r.message_id=? ORDER BY r.member_id",
+                         (message_id,))
+        return [dict(row) for row in rows]
+
+    def visible_message(self, c, me, message_id):
+        return c.execute(f"SELECT m.* FROM messages m WHERE m.id=?2 AND m.space_id=?3 AND {self.VISIBLE_SQL} "
+                         f"AND {self.channel_sql(c, me)}", (me["id"], message_id, me["space_id"])).fetchone()
+
+    def set_reaction(self, me, message_id, emoji, remove=False):
+        if not remove and emoji not in ("👍", "❤️", "😂", "🎉", "👀"):
+            raise ApiError(400, "choose one of 👍 ❤️ 😂 🎉 👀")
+
+        def fn(c):
+            if self.visible_message(c, me, message_id) is None:
+                raise ApiError(404, "message not found")
+            pair = (message_id, me["id"])
+            if remove:
+                changed = c.execute("DELETE FROM message_reactions WHERE message_id=? AND member_id=?", pair)
+            else:
+                changed = c.execute("INSERT INTO message_reactions(message_id, member_id, emoji) VALUES(?,?,?) "
+                                    "ON CONFLICT(message_id, member_id) DO UPDATE SET emoji=excluded.emoji "
+                                    "WHERE emoji<>excluded.emoji", (*pair, emoji))
+            data = {"message_id": message_id, "member_id": me["id"], "name": me["name"], "emoji": emoji}
+            if changed.rowcount:
+                self.event(c, me["space_id"], me["id"], "reaction", data)
+            return {"seq": self.cursor(c, me["space_id"]), "data": data}
+        return self.write(fn)
+
     def post_message(self, me, body):
         text = check_text(body.get("body"), "body", MAX_MESSAGE, required=True)
         kind = body.get("kind", "chat")
@@ -3162,8 +3202,7 @@ class Store:
             channel = team_id
             debate_id = None
             if reply_to is not None:
-                parent = c.execute(f"SELECT m.* FROM messages m WHERE m.id=?2 AND m.space_id=?3 AND {self.VISIBLE_SQL} "
-                                   f"AND {self.channel_sql(c, me)}", (me["id"], reply_to, sid)).fetchone()
+                parent = self.visible_message(c, me, reply_to)
                 if parent is None:
                     raise ApiError(400, "reply_to is not a message you can see in this space")
                 thread_id = parent["thread_id"] or parent["id"]
@@ -5623,7 +5662,7 @@ class Store:
             settings = self.settings(c, space_id)
             viewer = None
             if viewer_account is not None:
-                viewer = c.execute("SELECT id FROM members WHERE space_id=? AND account_id=? AND revoked=0",
+                viewer = c.execute("SELECT * FROM members WHERE space_id=? AND account_id=? AND revoked=0",
                                    (space_id, viewer_account)).fetchone()
             warnings = []
             members = []
@@ -5690,6 +5729,9 @@ class Store:
             evs = []
             for e in c.execute("SELECT * FROM events WHERE space_id=? ORDER BY seq DESC LIMIT ?", (space_id, events)).fetchall():
                 data = json.loads(e["data"])
+                if e["type"] == "reaction" and viewer_account is not None and (
+                        viewer is None or self.visible_message(c, viewer, data["message_id"]) is None):
+                    continue
                 if e["type"] == "message.posted" and viewer_account is not None and data.get("to") and \
                         (viewer is None or viewer["id"] not in [x["id"] for x in data["to"] if x] + [(data.get("author") or {}).get("id")]):
                     data = {"private": True}
@@ -5893,6 +5935,8 @@ ROUTES = [
     ("POST", S + r"/todos/(?P<tid>\d{1,15})/release", "release_todo", True),
     ("GET", S + r"/messages", "messages", True),
     ("POST", S + r"/messages", "post_message", True),
+    ("PUT", S + r"/messages/(?P<mid>\d{1,15})/reaction", "put_reaction", True),
+    ("DELETE", S + r"/messages/(?P<mid>\d{1,15})/reaction", "remove_reaction", True),
     ("GET", S + r"/teams", "teams", True),
     ("POST", S + r"/teams", "create_team", True),
     ("PATCH", S + r"/teams/(?P<tid>\d{1,15})", "update_team", True),
@@ -6699,6 +6743,12 @@ class Handler(BaseHTTPRequestHandler):
             for_me=q.get("for_me", ["0"])[0] in ("1", "true"), kind=q.get("kind", [None])[0],
             thread=int_param(q, "thread", None, 0, MAX_ID), channel=channel_param(q),
             debate=int_param(q, "debate", None, 0, MAX_ID), q=search_param(q))}
+
+    def api_put_reaction(self, acct, me, body, q, mid):
+        return self.store.set_reaction(me, int(mid), body.get("emoji"))
+
+    def api_remove_reaction(self, acct, me, body, q, mid):
+        return self.store.set_reaction(me, int(mid), None, remove=True)
 
     def api_post_message(self, acct, me, body, q):
         return self.store.post_message(me, body)

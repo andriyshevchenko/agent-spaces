@@ -592,13 +592,71 @@
       const m = it.m;
       const cont = last && m.kind === 'chat' && last.kind === 'chat' && last.author && m.author && last.author.id === m.author.id &&
         !m.reply_to && (new Date(m.created_at) - new Date(last.created_at)) < 5 * 60000;
-      kids.push(messageEl(m, cont));
+      const message = messageEl(m, cont);
+      (message.querySelector('.main') || message).append(reactionBar(m));
+      kids.push(message);
       last = m;
     }
     flushRun();
     fill(box, ...kids);
     if (keepPos) box.scrollTop = prevTop + (box.scrollHeight - prevH);
     else if (near) box.scrollTop = box.scrollHeight;
+  }
+  const reactionChoices = ['👍', '❤️', '😂', '🎉', '👀'];
+  function reactionBar(m) {
+    const reactions = m.reactions || [];
+    const bar = h('div', { class: 'reaction-bar', id: 'reactions-' + m.id,
+      onclick: (event) => event.stopPropagation() });
+    const button = (text, label) => h('button', { type: 'button', class: 'border tight',
+      'aria-label': label, onclick: () => openReactions(m) }, text);
+    if (!st.space.space.archived) bar.append(button('+ ☺', 'Choose a reaction'));
+    for (const emoji of reactionChoices) {
+      const names = reactions.filter((r) => r.emoji === emoji).map((r) => r.name);
+      if (names.length) bar.append(button(emoji + ' ' + names.length, emoji + ': ' + names.join(', ')));
+    }
+    return bar;
+  }
+
+  function openReactions(m) {
+    const sid = st.sid;
+    const content = h('div', {});
+    const dialog = sheet('Reactions', content, [h('button', { onclick: () => dialog.close() }, 'Close')]);
+    dialog.id = 'reaction-sheet-' + m.id;
+    function paint() {
+      const reactions = m.reactions || [];
+      const mine = reactions.find((r) => r.member_id === st.space.me.id);
+      fill(content, reactionChoices.map((emoji) => {
+        const selected = !!mine && mine.emoji === emoji;
+        const names = reactions.filter((r) => r.emoji === emoji).map((r) => r.name);
+        return h('div', { class: 'reaction-row' }, h('button', { type: 'button', class: 'border',
+          disabled: st.space.space.archived, 'aria-pressed': String(selected),
+          'aria-label': (selected ? 'Remove ' : 'React with ') + emoji,
+          onclick: run(async () => {
+            const result = selected
+              ? await api('DELETE', `/api/spaces/${sid}/messages/${m.id}/reaction`)
+              : await api('PUT', `/api/spaces/${sid}/messages/${m.id}/reaction`, { emoji });
+            if (st.sid === sid) applyReaction(result);
+          }) }, emoji), h('span', {}, names.join(', ')));
+      }));
+    }
+    dialog.addEventListener('reactions-changed', paint);
+    paint();
+  }
+
+  function applyReaction(event) {
+    const data = event.data;
+    const item = st.items.find((x) => x.kind === 'msg' && x.id === data.message_id);
+    if (!item) return;
+    const m = item.m;
+    if (!m.reactionSeq) m.reactionSeq = new Map();
+    if ((m.reactionSeq.get(data.member_id) || 0) >= event.seq) return;
+    m.reactionSeq.set(data.member_id, event.seq);
+    m.reactions = (m.reactions || []).filter((r) => r.member_id !== data.member_id);
+    if (data.emoji) m.reactions.push(data);
+    const bar = document.getElementById('reactions-' + m.id);
+    if (bar) bar.replaceWith(reactionBar(m));
+    const dialog = document.getElementById('reaction-sheet-' + m.id);
+    if (dialog) dialog.dispatchEvent(new Event('reactions-changed'));
   }
   function messageEl(m, cont) {
     const sp = st.space;
@@ -848,7 +906,9 @@
       try { data = JSON.parse(ev.data); } catch (e) { return; }
       let changed = false, refresh = false;
       for (const e of data.events) {
-        if (e.type === 'message.posted') {
+        if (e.type === 'reaction') {
+          applyReaction(e);
+        } else if (e.type === 'message.posted') {
           if (addMessage(e.data)) {
             changed = true;
             const mine = e.data.author && e.data.author.id === st.space.me.id;
