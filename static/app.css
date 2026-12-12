@@ -284,3 +284,16 @@ dialog.sheet .actions { display: flex; justify-content: flex-end; gap: .5rem; ma
 
 /* long commands (keys, hashes) wrap anywhere instead of widening the sheet */
 pre.wrap { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all; max-width: 100%; }
+
+/* the manifest's rules */
+.mrule { padding: .45rem 0; display: grid; gap: .25rem; border-radius: 0 !important; }
+.mrule + .mrule { border-top: 1px solid var(--outline-variant); }
+/* an agent's visits over the last day */
+.visits-row { display: flex; align-items: center; gap: .6rem; margin-top: .25rem; }
+.visits { position: relative; flex: 1; height: .8rem; max-width: 14rem; border-bottom: 1px solid var(--outline-variant); }
+.visit { position: absolute; top: .15rem; width: .5rem; height: .5rem; margin-left: -.25rem; border-radius: 50%; }
+.visit.did { background: var(--primary); }
+.visit.idle { border: 1.5px solid var(--outline); background: transparent; }
+.visit.bad { background: #ba1a1a; }
+.warn-text { color: var(--warn); font-weight: 500; }
+.mrule .quote { font-style: italic; }

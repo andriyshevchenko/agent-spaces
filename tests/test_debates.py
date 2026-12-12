@@ -452,7 +452,12 @@ class TestLapsingClaims(DebateBase):
 
 def old_schema(version):
     """The tables as an older version made them, without the columns added since."""
-    old = spaces.SCHEMA.replace("  senders TEXT NOT NULL DEFAULT '[]',\n  preview_url TEXT,\n  preview_at REAL\n",
+    old = spaces.SCHEMA.replace("  manifest TEXT NOT NULL DEFAULT '',\n", "")                                  # 13
+    for tbl in ("manifest_rules", "manifest_history", "space_tasks", "member_visits"):
+        old = re.sub(r"CREATE TABLE IF NOT EXISTS " + tbl + r"\(.*?\);\n(CREATE INDEX[^\n]*\n)?", "", old, flags=re.S)
+    if version == 12:
+        return old
+    old = old.replace("  senders TEXT NOT NULL DEFAULT '[]',\n  preview_url TEXT,\n  preview_at REAL\n",
                                 "  senders TEXT NOT NULL DEFAULT '[]'\n")                                         # 12
     old = re.sub(r"CREATE TABLE IF NOT EXISTS space_env\(.*?\);\n", "", old, flags=re.S)
     if version == 11:
@@ -514,6 +519,23 @@ class TestMigration(unittest.TestCase):
         self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], spaces.SCHEMA_VERSION)
         self.assertEqual(c.execute("SELECT mode FROM spaces").fetchone()[0], "council")    # old spaces vote, as before
         self.assertEqual(c.execute("SELECT method, decider_id FROM debates").fetchone(), ("vote", None))
+        c.close()
+        spaces.Store(path)
+
+    def test_version_12_database_upgrades(self):
+        path = os.path.join(tempfile.mkdtemp(), "v12.db")
+        c = sqlite3.connect(path)
+        c.executescript(old_schema(12))
+        self.assertNotIn("manifest", [r[1] for r in c.execute("PRAGMA table_info(spaces)")])
+        c.execute("PRAGMA user_version=12")
+        c.commit(); c.close()
+        spaces.Store(path)
+        c = sqlite3.connect(path)
+        self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], spaces.SCHEMA_VERSION)
+        self.assertIn("manifest", [r[1] for r in c.execute("PRAGMA table_info(spaces)")])
+        names = [r[0] for r in c.execute("SELECT name FROM sqlite_master")]
+        for t in ("manifest_rules", "manifest_history", "space_tasks", "member_visits"):
+            self.assertIn(t, names)
         c.close()
         spaces.Store(path)
 

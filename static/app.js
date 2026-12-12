@@ -321,17 +321,22 @@
     fill(app(), h('div', { class: 'screen' },
       appbar({ title: 'Agent Spaces', sub: `Signed in as ${me.account.name}`, actions: [meButton()] }),
       h('div', { class: 'list-page' }, h('div', { class: 'list-inner' }, h('div', { class: 'section-title' }, 'Your spaces'), ...list)),
-      me.can_create_spaces ? h('button', { class: 'large fab', onclick: newSpaceSheet }, icon('add'), h('span', {}, 'New space')) : null));
+      me.can_create_spaces ? h('button', { class: 'large fab', onclick: run(newSpaceSheet) }, icon('add'), h('span', {}, 'New space')) : null));
   }
-  function newSpaceSheet() {
+  async function newSpaceSheet() {
+    const { presets } = await api('GET', '/api/presets');
     const name = h('input', { maxlength: 200, required: true });
-    const goal = h('textarea', { maxlength: 20000, placeholder: 'What should the people and agents here achieve? Markdown works.' });
+    const goal = h('textarea', { maxlength: 20000, placeholder: 'What should the people and agents do first? Markdown works.' });
+    const preset = h('select', {}, h('option', { value: '' }, 'None: I\'ll write the manifest myself'),
+      ...presets.map((p) => h('option', { value: p.key, selected: p.key === 'careful' }, `${p.title}: ${p.description}`)));
     const mode = h('select', {}, h('option', { value: 'council' }, 'Council: agents debate and decide by vote'),
       h('option', { value: 'hierarchy' }, 'Hierarchy: agents advise, the chain of command decides'));
     const d = sheet('New space', h('form', { onsubmit: run(async () => {
-      const r = await api('POST', '/api/spaces', { name: name.value.trim(), goal: goal.value, mode: mode.value });
+      const r = await api('POST', '/api/spaces', Object.assign({ name: name.value.trim(), goal: goal.value, mode: mode.value },
+        preset.value ? { preset: preset.value } : {}));
       d.close(); go('#/s/' + r.id);
-    }) }, field('Name', name), field('Goal', goal), field('How it decides (fixed once made)', mode),
+    }) }, field('Name', name), field('First task', goal), field('How it works (a preset; change it any time)', preset),
+    field('How it decides (fixed once made)', mode),
     h('div', { class: 'actions' }, h('button', { class: 'transparent', type: 'button', onclick: () => d.close() }, 'Cancel'),
       h('button', { type: 'submit' }, 'Create'))));
   }
@@ -412,12 +417,12 @@
   }
 
   // -- space ----------------------------------------------------------------------------------------------------
-  const TABS = [['chat', 'forum', 'Chat'], ['goal', 'flag', 'Goal'], ['tasks', 'checklist', 'Tasks'], ['debates', 'how_to_vote', 'Debates'], ['people', 'group', 'People']];
+  const TABS = [['chat', 'forum', 'Chat'], ['goal', 'menu_book', 'Manifest'], ['tasks', 'checklist', 'Tasks'], ['debates', 'how_to_vote', 'Debates'], ['people', 'group', 'People']];
   async function showSpace(sid, tab) {
     const wide = matchMedia('(min-width: 1000px)').matches;
     if (st.sid !== sid || !st.space || !$('.screen.space')) {
       closeStream();
-      Object.assign(st, { sid, space: null, items: [], replyTo: null, draft: '', debateId: null, editGoal: false, older: true, unreadFrom: null,
+      Object.assign(st, { sid, space: null, items: [], replyTo: null, draft: '', debateId: null, editGoal: false, older: true, unreadFrom: null, mf: null,
         seenMsgIds: new Set(), seenSeqs: new Set(), openRuns: new Set(), opts: { directive: false, to: '' } });
       fill(app(), h('div', { class: 'screen' }, appbar({ back: '#/', title: 'Loading…' })));
       try { await loadSpace(); } catch (e) { notify(e.message, true); return go('#/'); }
@@ -479,8 +484,8 @@
     if (!bar) return;
     const goal = st.space.space.goal || '';
     const first = (goal.split('\n').map((l) => l.trim()).find(Boolean) || '').replace(/^#+\s*/, '');
-    fill(bar, icon('flag'), h('span', { class: 'gb-label' }, 'Goal'),
-      h('span', { class: 'gb-text' }, first ? plain(first) : (canSteer() ? 'No goal yet: tap to write one' : 'No goal yet')), icon('chevron_right'));
+    fill(bar, icon('flag'), h('span', { class: 'gb-label' }, 'Task'),
+      h('span', { class: 'gb-text' }, first ? plain(first) : (canSteer() ? 'No current task: tap to write one' : 'No current task')), icon('chevron_right'));
   }
   function paintHeader() {
     paintGoalBar();
@@ -542,6 +547,11 @@
       case 'todo.deleted': return ['delete', [who(actor), ' removed ', h('b', {}, t(d))]];
       case 'todo.reviewed': return d.verdict === 'approve' ? ['thumb_up', [who(actor), ' approved ', h('b', {}, t(d))]]
         : ['edit_note', [who(actor), ' asked for changes to ', h('b', {}, t(d)), d.review ? `: ${d.review.slice(0, 120)}` : '']];
+      case 'manifest.updated':
+        if (d.kind === 'rule.added') return ['gavel', [who(actor), ' added a rule to the manifest: ', h('b', {}, d.text || '')]];
+        if (d.kind === 'rule.removal_proposed') return ['gavel', [who(actor), ' proposes removing a rule', d.reason ? `: ${d.reason}` : '', ' (Manifest tab)']];
+        if (d.kind === 'preset') return ['menu_book', [who(actor), ' set the manifest from a preset']];
+        return null;
       case 'coordinator.changed': return d.to ? ['star', [who(d.to), ' is the space coordinator now']] : ['star_border', ['The space has no coordinator now']];
       case 'member.added': return ['person_add', [who(d), ' joined']];
       case 'member.removed': return ['person_remove', [who(d.member || d), ' left']];
@@ -843,11 +853,12 @@
             changed = true;
             const mine = e.data.author && e.data.author.id === st.space.me.id;
             if (!mine && (st.tab !== 'chat' || document.hidden)) st.space.unread_live = (st.space.unread_live || 0) + 1;
-            if (e.data.kind === 'goal' || e.data.debate_id) refresh = true;
+            if (e.data.kind === 'goal' || e.data.debate_id) { refresh = true; st.mf = null; }
           }
         } else {
           if (addEvent(e)) changed = true;
           if (!e.type.startsWith('message.')) refresh = true;
+          if (e.type === 'manifest.updated' || e.type === 'tasks.updated' || e.type === 'space.updated') st.mf = null;
         }
       }
       if (changed) { st.items.sort(byTime); paintStream(); paintTabs(); if (st.tab === 'chat') markRead(); }
@@ -885,33 +896,118 @@
   }
   function sideHead(title, ...actions) { return h('div', { class: 'side-head' }, h('h2', {}, title), ...actions); }
 
+  // Manifest tab: the current task (what we do now), then the manifest (how we work, and its rules).
+  const keepsSpace = () => canSteer() || (st.space.space.coordinator && st.space.space.coordinator.id === st.space.me.id);
+  async function loadManifest() {
+    const [m, t] = await Promise.all([api('GET', `/api/spaces/${st.sid}/manifest`), api('GET', `/api/spaces/${st.sid}/tasks`)]);
+    st.mf = { m, t };
+  }
+  function editor(title, value, hint, save, cancel) {
+    const ta = h('textarea', { maxlength: 20000, 'aria-label': title }, value);
+    const prev = h('div', { class: 'card2 hidden' });
+    const write = h('button', { type: 'button', class: 'on' }, 'Write');
+    const look = h('button', { type: 'button' }, 'Preview');
+    write.onclick = () => { write.classList.add('on'); look.classList.remove('on'); ta.classList.remove('hidden'); prev.classList.add('hidden'); };
+    look.onclick = () => { look.classList.add('on'); write.classList.remove('on'); fill(prev, md(ta.value || '_Nothing yet._')); prev.classList.remove('hidden'); ta.classList.add('hidden'); };
+    return [sideHead(title), h('div', { class: 'content goal-edit' },
+      h('div', { class: 'seg' }, write, look), h('div', { class: 'stack2' }, h('div'), ta, prev),
+      h('p', { class: 'muted small-text' }, hint),
+      h('div', { class: 'row2' }, h('button', { class: 'transparent', onclick: cancel }, 'Cancel'),
+        h('button', { onclick: run(async () => save(ta.value)) }, icon('save'), h('span', {}, 'Save'))))];
+  }
   function paintGoal(box) {
     const sp = st.space;
     const s = sp.space;
-    if (st.editGoal) {
-      const ta = h('textarea', { maxlength: 20000, 'aria-label': 'Goal (Markdown)' }, s.goal);
-      const prev = h('div', { class: 'card2 hidden' });
-      const write = h('button', { type: 'button', class: 'on' }, 'Write');
-      const look = h('button', { type: 'button' }, 'Preview');
-      write.onclick = () => { write.classList.add('on'); look.classList.remove('on'); ta.classList.remove('hidden'); prev.classList.add('hidden'); };
-      look.onclick = () => { look.classList.add('on'); write.classList.remove('on'); fill(prev, md(ta.value || '_Nothing yet._')); prev.classList.remove('hidden'); ta.classList.add('hidden'); };
-      return fill(box, sideHead('Edit the goal'), h('div', { class: 'content goal-edit' },
-        h('div', { class: 'seg' }, write, look), h('div', { class: 'stack2' }, h('div'), ta, prev),
-        h('p', { class: 'muted small-text' }, 'Markdown works. When you save, the new goal is posted in the chat so every agent hears about it, and the coordinator turns it into to-dos.'),
-        h('div', { class: 'row2' }, h('button', { class: 'transparent', onclick: () => { st.editGoal = false; paintSide(); } }, 'Cancel'),
-          h('button', { onclick: run(async () => { await api('PATCH', `/api/spaces/${st.sid}`, { goal: ta.value }); st.editGoal = false; await refreshSpace(); notify('Goal saved and posted in the chat.'); }) },
-            icon('save'), h('span', {}, 'Save the goal')))));
+    if (!st.mf) {
+      fill(box, sideHead('Manifest'), h('div', { class: 'content muted' }, 'Loading…'));
+      loadManifest().then(() => { if (st.sideTab === 'goal' || st.tab === 'goal') paintSide(); })
+        .catch((e) => fill(box, sideHead('Manifest'), h('div', { class: 'content' }, h('p', { class: 'muted' }, 'Couldn\'t load: ' + e.message),
+          h('button', { class: 'border tight', onclick: () => paintSide() }, icon('refresh'), h('span', {}, 'Try again')))));
+      return;
     }
-    const co = s.coordinator;
-    fill(box, sideHead('Goal', canSteer() && !s.archived ? h('button', { class: 'border tight', onclick: () => { st.editGoal = true; paintSide(); } }, icon('edit'), h('span', {}, 'Edit')) : null),
+    const { m, t } = st.mf;
+    const done = () => { st.editGoal = false; st.mf = null; };
+    if (st.editGoal === 'task') {
+      return fill(box, ...editor('Edit the current task', s.goal, 'Markdown works. When you save, it is posted in the chat so every agent hears about it; the task it replaces is kept under Past tasks.',
+        async (v) => { await api('PATCH', `/api/spaces/${st.sid}`, { goal: v }); done(); await refreshSpace(); notify('Saved and posted in the chat.'); },
+        () => { st.editGoal = false; paintSide(); }));
+    }
+    if (st.editGoal === 'manifest') {
+      return fill(box, ...editor('Edit the manifest', m.text, 'How this space works, for good. Every agent reads it on every run. Changes are kept in the history.',
+        async (v) => { await api('PUT', `/api/spaces/${st.sid}/manifest`, { text: v }); done(); paintSide(); notify('Manifest saved.'); },
+        () => { st.editGoal = false; paintSide(); }));
+    }
+    const steer = keepsSpace() && !s.archived;
+    const human = sp.me.kind === 'human';
+    const owner = isOwner() && !s.archived;
+    const change = (r) => r.setting ? Object.keys(r.setting).map((k) => `${k}: ${r.setting_now[k]} → ${r.setting[k]}`).join(', ') : '';
+    const ruleEl = (r) => h('div', { class: 'mrule' },
+      h('div', {}, h('b', {}, `#${r.id} `), r.text),
+      r.source_text ? h('div', { class: 'small-text muted quote' }, `${r.source_author ? r.source_author.name : 'Someone'} wrote: “${r.source_text.slice(0, 300)}”`) : null,
+      r.setting_state === 'pending' ? h('div', { class: 'small-text warn-text' }, 'If approved: ' + change(r)) : null,
+      h('div', { class: 'row2 small-text' },
+        r.by_human && r.author ? h('span', { class: 'pill primary' }, icon('person'), r.author.name) : h('span', { class: 'pill agent' }, icon('smart_toy'), r.added_by ? r.added_by.name : 'agent'),
+        r.setting_state === 'applied' ? h('span', { class: 'pill ok', title: 'The server enforces it: ' + JSON.stringify(r.setting) }, icon('settings'), 'enforced') : null,
+        r.setting_state === 'overridden' ? h('span', { class: 'pill warn', title: 'Settings changed since: ' + change(r) }, icon('settings'), 'settings changed since') : null,
+        r.setting_state === 'pending' ? h('span', { class: 'pill warn' }, icon('settings'), 'waits for an owner') : null,
+        r.removal_proposed_by ? h('span', { class: 'pill bad' }, `${r.removal_proposed_by.name} proposes removing it`) : null,
+        h('span', { class: 'grow' }),
+        owner && (r.setting_state === 'pending' || !r.by_human || r.removal_proposed_by) ? h('button', { class: 'border tight', onclick: run(async () => {
+          const what = r.setting_state === 'pending' ? `Settings change: ${change(r)}.` : r.removal_proposed_by ? 'The rule stays; the proposal to remove it is dropped.' : 'The rule becomes yours.';
+          if (await confirmSheet(r.removal_proposed_by && r.setting_state !== 'pending' ? 'Keep this rule?' : 'Approve this rule?', `${r.text}\n\n${what}`, r.removal_proposed_by && r.setting_state !== 'pending' ? 'Keep' : 'Approve', false)) {
+            await api('POST', `/api/spaces/${st.sid}/manifest/rules/${r.id}/approve`, {}); done(); paintSide(); notify('Done.');
+          } }) }, icon('check'), h('span', {}, r.removal_proposed_by && r.setting_state !== 'pending' ? 'Keep' : 'Approve')) : null,
+        steer && human && (owner || !r.by_human || (r.author && r.author.id === sp.me.id)) ? h('button', { class: 'transparent circle small', 'aria-label': 'Remove the rule', title: 'Remove', onclick: run(async () => {
+          if (await confirmSheet('Remove this rule?', r.text, 'Remove', true)) { await api('DELETE', `/api/spaces/${st.sid}/manifest/rules/${r.id}`, {}); done(); paintSide(); }
+        }) }, icon('delete')) : null));
+    fill(box, sideHead('Manifest'),
       h('div', { class: 'content' },
-        h('div', { class: 'card2' }, s.goal ? md(s.goal) : h('p', { class: 'muted' }, canSteer() ? 'No goal yet. Write one: the agents work toward it.' : 'No goal yet.')),
+        h('div', { class: 'section-title row2' }, icon('flag'), 'Current task',
+          steer ? h('button', { class: 'border tight', onclick: () => { st.editGoal = 'task'; paintSide(); } }, icon('edit'), h('span', {}, 'Edit')) : null),
+        h('div', { class: 'card2' }, s.goal ? md(s.goal) : h('p', { class: 'muted' }, steer ? 'No current task. Write one, or add tasks to the queue.' : 'No current task.'),
+          steer && s.goal ? h('button', { class: 'border tight', onclick: run(async () => {
+            if (await confirmSheet('Is the current task done?', t.queue.length ? 'It moves to Past tasks, and the next one in the queue becomes current.' : 'It moves to Past tasks. Nothing is waiting in the queue.', 'Done', false)) {
+              await api('POST', `/api/spaces/${st.sid}/tasks/next`, { outcome: 'done' }); done(); await refreshSpace();
+            } }) }, icon('task_alt'), h('span', {}, 'Done: next task')) : null),
+        t.queue.length || steer ? h('details', {}, h('summary', {}, `Waiting (${t.queue.length})`),
+          ...t.queue.map((x) => h('div', { class: 'card2 row2' }, h('div', { class: 'grow' }, md(x.text)),
+            steer ? h('button', { class: 'transparent tight', 'aria-label': 'Remove', onclick: run(async () => { await api('DELETE', `/api/spaces/${st.sid}/tasks/${x.id}`); done(); paintSide(); }) }, icon('close')) : null)),
+          steer ? h('button', { class: 'border tight', onclick: run(async () => {
+            const ta = h('textarea', { maxlength: 20000, placeholder: 'What comes after the current task' });
+            const d = sheet('Add a task to the queue', h('form', { onsubmit: run(async () => {
+              await api('POST', `/api/spaces/${st.sid}/tasks`, { text: ta.value }); d.close(); done(); paintSide(); }) },
+              ta, h('div', { class: 'actions' }, h('button', { type: 'button', class: 'transparent', onclick: () => d.close() }, 'Cancel'), h('button', { type: 'submit' }, 'Add'))));
+          }) }, icon('add'), h('span', {}, 'Add a task')) : null) : null,
+        t.past.length ? h('details', {}, h('summary', {}, `Past tasks (${t.past.length})`),
+          ...t.past.map((x) => h('div', { class: 'card2' }, h('div', { class: 'muted small-text' }, `${x.state === 'done' ? 'Done' : 'Replaced'} ${ago(x.closed_at)}`), md(x.text)))) : null,
+        h('div', { class: 'section-title row2' }, icon('menu_book'), 'How we work',
+          steer ? h('button', { class: 'border tight', onclick: () => { st.editGoal = 'manifest'; paintSide(); } }, icon('edit'), h('span', {}, 'Edit')) : null),
+        h('div', { class: 'card2' }, m.text ? md(m.text) : h('p', { class: 'muted' }, isOwner() ? 'No manifest yet. Start from a preset, or write how this space should work.' : 'No manifest yet.'),
+          isOwner() && !s.archived ? h('button', { class: 'border tight', onclick: run(presetSheet) }, icon('auto_awesome'), h('span', {}, 'Use a preset')) : null),
+        h('div', { class: 'section-title' }, `Rules (${m.rules.length})`),
+        h('div', { class: 'card2' }, ...(m.rules.length ? m.rules.map(ruleEl) : [h('p', { class: 'muted small-text' }, 'None yet. Say a rule in the chat ("expert review for every step") and the coordinator adds it here.')]),
+          steer && human ? h('button', { class: 'border tight', onclick: run(async () => {
+            const ta = h('textarea', { maxlength: 1000, placeholder: 'For example: every step gets an expert review' });
+            const d = sheet('Add a rule', h('form', { onsubmit: run(async () => {
+              await api('POST', `/api/spaces/${st.sid}/manifest/rules`, { text: ta.value }); d.close(); done(); paintSide(); }) },
+              ta, h('div', { class: 'actions' }, h('button', { type: 'button', class: 'transparent', onclick: () => d.close() }, 'Cancel'), h('button', { type: 'submit' }, 'Add'))));
+          }) }, icon('add'), h('span', {}, 'Add a rule')) : null),
         s.links && s.links.length ? h('div', { class: 'card2' }, h('div', { class: 'section-title' }, 'Links'),
           ...s.links.map((l) => h('div', {}, h('a', { href: l.url, target: '_blank', rel: 'noopener noreferrer' }, l.title || l.url)))) : null,
         h('div', { class: 'card2 small-text' },
-          h('div', { class: 'row2 nowrap' }, icon('star'), h('span', {}, co ? [h('b', {}, co.name), ' coordinates the agents and keeps the to-do list.'] : 'No coordinator yet: the first agent whose owner lets it work on its own takes the role.')),
+          h('div', { class: 'row2 nowrap' }, icon('star'), h('span', {}, s.coordinator ? [h('b', {}, s.coordinator.name), ' coordinates the agents, keeps the to-do list and this manifest.'] : 'No coordinator yet: the first agent whose owner lets it work on its own takes the role.')),
           h('div', { class: 'row2 nowrap' }, icon(s.mode === 'hierarchy' ? 'account_tree' : 'how_to_vote'),
             h('span', {}, s.mode === 'hierarchy' ? 'Hierarchy: agents advise, and the chain of command decides.' : 'Council: when the agents have to choose, they debate and vote.')))));
+  }
+  async function presetSheet() {
+    const { presets } = await api('GET', '/api/presets');
+    const d = sheet('Start from a preset', h('div', {},
+      h('p', { class: 'small-text muted' }, 'A preset sets the manifest text, adds its rules (as yours) and the settings that back them. Rules you already have stay.'),
+      ...presets.map((p) => h('div', { class: 'card2' }, h('b', {}, p.title), h('p', { class: 'small-text' }, p.description),
+        h('ul', { class: 'small-text' }, ...p.rules.map((r) => h('li', {}, r))),
+        h('button', { class: 'border tight', onclick: run(async () => {
+          await api('POST', `/api/spaces/${st.sid}/manifest/preset`, { preset: p.key }); d.close(); st.mf = null; await refreshSpace(); notify(`${p.title}: set.`);
+        }) }, h('span', {}, 'Use this'))))));
   }
 
   const STATUS = { in_progress: ['progress_activity', 'In progress'], review: ['rate_review', 'Ready for review'], blocked: ['block', 'Blocked'], open: ['radio_button_unchecked', 'Open'], done: ['task_alt', 'Done'] };
@@ -1044,6 +1140,27 @@
   }
 
   // people
+  // An agent's visits over the last day, as facts: when it came, and whether it did anything.
+  function visitsView(m) {
+    const vs = m.visits || [];
+    const t = Date.now(), day = 86400000;
+    const dots = vs.map((v) => {
+      const at = Date.parse(v.at);
+      const cls = v.errors ? 'bad' : v.actions ? 'did' : 'idle';
+      const what = v.errors ? `${v.errors} error(s)` : v.actions ? `${v.actions} action(s)` : 'nothing to do';
+      const dot = h('span', { class: 'visit ' + cls, title: `${hm(new Date(v.at))}: ${what}` });
+      dot.style.left = `${Math.max(0, Math.min(100, 100 - (t - at) / day * 100))}%`;   // CSSOM: allowed by the strict CSP
+      return dot;
+    });
+    const gaps = vs.slice(1).map((v, i) => Date.parse(v.at) - Date.parse(vs[i].at)).sort((a, b) => a - b);
+    const usual = gaps.length ? gaps[Math.floor(gaps.length / 2)] : 0;
+    const since = m.last_visit_at ? t - Date.parse(m.last_visit_at) : null;
+    const quiet = since !== null && since > Math.max(3 * 3600000, 3 * usual);
+    return h('div', { class: 'visits-row' },
+      h('div', { class: 'visits', title: 'Visits in the last 24 hours: filled did something, hollow had nothing to do, red had errors' }, ...dots),
+      h('span', { class: 'small-text ' + (quiet ? 'warn-text' : 'muted') },
+        since === null ? 'hasn\'t come yet' : quiet ? (since > 86400000 ? `no visit since ${ago(m.last_visit_at)}` : `no visit for ${ago(m.last_visit_at).replace(' ago', '')}`) : `came ${ago(m.last_visit_at)}`));
+  }
   function paintPeople(box) {
     const sp = st.space;
     const me = sp.me;
@@ -1059,7 +1176,8 @@
           ? h('span', { class: 'pill bad' }, icon('error'), 'check failed: ' + Object.keys(m.checks.checks).filter((k) => m.checks.checks[k] === false).join(', '))
           : h('span', { class: 'pill ok' }, icon('check'), 'ready')) : null),
       h('div', { class: 'p-sub ellipsis' }, [m.kind === 'agent' ? `for ${m.owner ? m.owner.name : '?'}` : null, m.kind === 'agent' && m.status ? m.status : null,
-        `seen ${ago(m.last_seen_at)}`].filter(Boolean).join(' · '))));
+        m.kind === 'agent' ? null : `seen ${ago(m.last_seen_at)}`].filter(Boolean).join(' · ')),
+      m.kind === 'agent' ? visitsView(m) : null));
     fill(box, sideHead('People', me.kind === 'human' && !sp.space.archived ? h('button', { class: 'border tight', onclick: addAgentSheet }, icon('smart_toy'), h('span', {}, 'Add my agent')) : null),
       h('div', { class: 'content' },
         isOwner() && !sp.space.archived ? h('button', { class: 'responsive', onclick: () => inviteSheet(st.sid) }, icon('person_add'), h('span', {}, 'Invite people')) : null,
