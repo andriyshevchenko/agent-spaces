@@ -19,7 +19,7 @@ Each one says what was decided and why. Not everything here is built yet.
 [working](mockups/current-task-working.png), [proposed done](mockups/current-task-proposed-done.png).
 At the top of the chat: the current task, its "done when" line and the list. Done items: a green
 check, struck through. In progress: the spinner, in bold. These two looks are frozen: don't change
-them. Not started: a small grey dot. When the coordinator proposes the task done, a card under the list
+them. Not started: a thin light circle, 1 px (option G, [mockup](mockups/not-started-G.png)). When the coordinator proposes the task done, a card under the list
 says so, with a button to review it.
 
 **Status.** Not built yet.
